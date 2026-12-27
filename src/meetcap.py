@@ -400,8 +400,15 @@ def transcribe_via_router(wav_path):
         "router response yielded no timestamped lines",
     )
     tmp_path = wav_path.with_suffix(".tmp")
-    tmp_path.write_text(transcript)
-    os.replace(tmp_path, txt_path)  # atomic: crash can't leave partial txt (#37)
+    try:
+        tmp_path.write_text(transcript)
+        os.replace(tmp_path, txt_path)  # atomic: crash can't leave partial txt (#37)
+    except OSError:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
     print(f"[DONE via router] {txt_path}")
     return str(txt_path)
 
@@ -481,8 +488,15 @@ def transcribe(wav_path):
             txt_path = wav_path.with_suffix(".txt")
             _preserve_complete_transcript(wav_path, txt_path, transcript, preserve_reason)
             tmp_path = wav_path.with_suffix(".tmp")
-            tmp_path.write_text(transcript)
-            os.replace(tmp_path, txt_path)
+            try:
+                tmp_path.write_text(transcript)
+                os.replace(tmp_path, txt_path)
+            except OSError:
+                try:
+                    tmp_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                raise
             print(f"[DONE] {txt_path}")
             return str(txt_path)
         finally:
