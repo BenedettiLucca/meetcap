@@ -747,7 +747,8 @@ def standalone_transcribe_cmd(wav_path_str: str) -> dict:
     """#29: Standalone transcribe — runs transcribe(Path(wav)) in-process, no daemon required.
 
     Missing file → explicit error, ok=False.
-    On success returns {"ok": True, "file": <txt_path>}.
+    On success returns {"ok": True, "file": <txt_path>}; a silence transcript (no
+    timestamped line) returns {"ok": True, "file": <txt_path>, "silence": True}.
     """
     wav = Path(wav_path_str)
     if not wav.exists():
