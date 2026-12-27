@@ -20,7 +20,7 @@ No cloud recording. No third-party transcription APIs. Your audio never leaves y
 - **Canonical entity resolution** — vault wiki & glossary canonical entity matching; `alias` and `fuzzy` rules auto-apply while `substring` matches are audit-only in `corrections.json`
 - **Local-first task suggestions** — anti-rewording against summary action items and local deduplication; your Obsidian daily task context never leaves your machine
 - **Durable export jobs** — background export queue with retries, status tracking (`exporting`, `last_export`), and explicit outcome reporting (`ok`, `degraded`, `failed`)
-- **Opt-in audio retention** — automatically purges old raw WAV recordings (`MEETCAP_RETENTION_DAYS`) only after verifying a complete transcript exists
+- **Opt-in audio retention** — automatically purges old raw WAV recordings (`MEETCAP_RETENTION_DAYS`) only after verifying a complete transcript exists (at least one timestamped line; header-only and silence transcripts never qualify a WAV for deletion)
 - **Obsidian vault export** — atomic `.partial` note and sidecar writing with frontmatter health metadata, collision-safe suffixes
 - **Desktop controls & indicators** — service-aware daemon, rofi menu with error notifications (rofi is optional), Waybar module (blank-when-idle, recording/transcribing states, CSS blink with `--blink-fallback`), and clean `notify-send` alerts (`-a Meetcap`, ≤ 2 positional arguments)
 
@@ -243,7 +243,7 @@ export MEETCAP_LLM_MODEL="qwen/qwen3.7-flash"
 export OBSIDIAN_VAULT_PATH="/path/to/your/vault"
 
 # Optional: Retention / Disk budget for raw WAV recordings (#36)
-# Purge WAVs older than N days if transcript is complete (default 0 = disabled)
+# Purge WAVs older than N days if transcript is complete — at least one timestamped line; header-only and silence transcripts never qualify (default 0 = disabled)
 export MEETCAP_RETENTION_DAYS="0"
 # Minimum free disk space in GB required to start recording (default 2.0)
 export MEETCAP_MIN_FREE_GB="2.0"
@@ -374,7 +374,7 @@ The test suite includes 520+ tests (523 tests in main suite) covering core busin
 - `room_manifest`: room routing manifest and grounded decisions section (`verified` with timestamps, `candidate`, `unresolved` with `[unverified]`)
 - `vault_exporter`: stages tracking, outcome evaluation (`ok`, `degraded`, `failed`), atomic staged `.partial` writes, and escaped YAML frontmatter with health metadata
 - `llm_client`: `httpx` client with connection timeouts, failure classification, and retry without `response_format` restricted strictly to structured output failures
-- `retention`: opt-in `MEETCAP_RETENTION_DAYS` purging only WAVs with complete transcripts, and `MEETCAP_MIN_FREE_GB` preflight space checks
+- `retention`: opt-in `MEETCAP_RETENTION_DAYS` purging only WAVs with complete transcripts (at least one timestamped line; header-only and silence transcripts never qualify), and `MEETCAP_MIN_FREE_GB` preflight space checks
 - `doctor`: health classification (stale socket/PID, wedged daemon, missing deps, and rofi as `optional-missing`)
 - `meetcap` daemon & integration: socket timeouts, single-instance `flock`, ffmpeg supervision, durable export jobs queue and retries, standalone `transcribe <wav>` vs daemon `transcribe-last`, and desktop alerts via `notify-send -a Meetcap`
 
@@ -427,7 +427,7 @@ meetcap/
 | `MEETCAP_LLM_MODEL` | `qwen/qwen3.7-flash` | LLM model for summary + tasks |
 | `OBSIDIAN_VAULT_PATH` | `~/vault` | Path to your Obsidian vault |
 | `MEETCAP_RUNTIME_DIR` | `$XDG_RUNTIME_DIR/meetcap` | User-isolated directory for socket, PID, state, and logs |
-| `MEETCAP_RETENTION_DAYS` | `0` | Opt-in retention: purge WAVs older than N days with complete transcripts (`0` = disabled) |
+| `MEETCAP_RETENTION_DAYS` | `0` | Opt-in retention: purge WAVs older than N days with complete transcripts (at least one timestamped line; header-only and silence transcripts never qualify; `0` = disabled) |
 | `MEETCAP_MIN_FREE_GB` | `2.0` | Minimum free disk space in GB required to start recording |
 | `MEETCAP_EXPORT_MAX_CONCURRENCY` | `2` | Max concurrent worker threads for chunk summarization and claims extraction (1–4) |
 | `MEETCAP_SOCKET_TIMEOUT` | `2.0` | Socket read/write timeout in seconds |
