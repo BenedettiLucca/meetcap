@@ -17,6 +17,7 @@ import socket
 import subprocess
 import threading
 import time
+from collections.abc import Mapping
 from datetime import datetime
 from pathlib import Path
 
@@ -343,8 +344,40 @@ def transcribe_via_router(wav_path):
         headers={"Content-Type": f"multipart/form-data; boundary={boundary}"},
     )
     with urllib.request.urlopen(req, timeout=1800) as resp:
-        result = json.loads(resp.read())
+        raw_body = resp.read()
 
+    try:
+        result = json.loads(raw_body)
+    except (json.JSONDecodeError, UnicodeDecodeError, TypeError) as exc:
+        raise IncompleteTranscriptError(
+            f"router response is not valid JSON ({type(exc).__name__})"
+        ) from exc
+
+    if not isinstance(result, Mapping):
+        raise IncompleteTranscriptError(
+            f"router response JSON must be a mapping, got {type(result).__name__}"
+        )
+
+    if "segments" not in result:
+        raise IncompleteTranscriptError(
+            "router response yielded 0 valid segments (segments=missing)"
+        )
+
+    raw_segments = result["segments"]
+    try:
+        validated_segments = transcript_segments.validate_segments(raw_segments)
+    except ValueError as exc:
+        raise IncompleteTranscriptError(
+            f"router response has invalid segments: {exc}"
+        ) from exc
+
+    if not validated_segments:
+        raw_count = len(raw_segments) if hasattr(raw_segments, "__len__") else 0
+        raise IncompleteTranscriptError(
+            f"router response yielded 0 valid segments (received={raw_count})"
+        )
+
+    formatted_lines = transcript_segments.format_transcript_lines(validated_segments)
     lines = [
         "# Meetcap Transcript",
         f"Date: {datetime.now().strftime('%Y-%m-%d %H:%M')}",
@@ -356,7 +389,7 @@ def transcribe_via_router(wav_path):
         "---",
         "",
     ]
-    lines.extend(transcript_segments.format_transcript_lines(result.get("segments", [])))
+    lines.extend(formatted_lines)
     transcript = "\n".join(lines)
     txt_path = wav_path.with_suffix(".txt")
     tmp_path = wav_path.with_suffix(".tmp")

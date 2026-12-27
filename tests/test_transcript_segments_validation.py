@@ -1,14 +1,19 @@
 """Unit tests for transcript segment validation and completeness contracts."""
+import json
 import math
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 from types import MappingProxyType
+from unittest.mock import MagicMock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 import transcript_segments
 import meetcap
+
+_REAL_TRANSCRIBE_VIA_ROUTER = meetcap.transcribe_via_router
 
 
 class TimestampedLineRegexTests(unittest.TestCase):
@@ -213,6 +218,103 @@ class TranscriptionContractConstantsTests(unittest.TestCase):
 
     def test_silence_speech_tolerance_constant(self):
         self.assertEqual(meetcap.SILENCE_SPEECH_TOLERANCE_S, 1.0)
+
+
+def _mock_urlopen_bytes(payload: bytes):
+    resp = MagicMock()
+    resp.read.return_value = payload
+    resp.__enter__.return_value = resp
+    resp.__exit__.return_value = False
+    return resp
+
+
+class TranscribeViaRouterValidationTests(unittest.TestCase):
+    """Step 3: transcribe_via_router validates before writing and preserves prior .txt."""
+
+    def _call_router(self, wav_path: Path, payload: bytes):
+        with patch("urllib.request.urlopen", return_value=_mock_urlopen_bytes(payload)):
+            return _REAL_TRANSCRIBE_VIA_ROUTER(wav_path)
+
+    def test_rejects_invalid_or_empty_responses_without_writing_or_clobbering(self):
+        secret = "TOP_SECRET_ROUTER_TRANSCRIPT"
+        prior_bytes = b"# Meetcap Transcript\n---\n\n[00:00 \xe2\x86\x92 00:05] prior valid\n"
+        bad_payloads = [
+            ("non_json", f"not json {secret}".encode()),
+            ("non_mapping_list", json.dumps([{"start": 0, "end": 1, "text": secret}]).encode()),
+            ("non_mapping_string", json.dumps(secret).encode()),
+            ("text_only_missing_segments", json.dumps({"text": secret}).encode()),
+            ("empty_segments", json.dumps({"text": secret, "segments": []}).encode()),
+            (
+                "whitespace_only_segments",
+                json.dumps({"segments": [{"start": 0.0, "end": 1.0, "text": "   "}]}).encode(),
+            ),
+            (
+                "malformed_segment_end_before_start",
+                json.dumps(
+                    {
+                        "segments": [
+                            {"start": 0.0, "end": 1.0, "text": secret},
+                            {"start": 2.0, "end": 1.0, "text": secret},
+                        ]
+                    }
+                ).encode(),
+            ),
+        ]
+        for label, payload in bad_payloads:
+            with self.subTest(case=label):
+                with tempfile.TemporaryDirectory() as tmp:
+                    wav = Path(tmp) / "meeting.wav"
+                    wav.write_bytes(b"\x00" * 64)
+                    txt = wav.with_suffix(".txt")
+                    tmp_file = wav.with_suffix(".tmp")
+
+                    with self.assertRaises(meetcap.IncompleteTranscriptError) as ctx:
+                        self._call_router(wav, payload)
+                    self.assertNotIn(secret, str(ctx.exception))
+                    self.assertFalse(txt.exists())
+                    self.assertFalse(tmp_file.exists())
+
+                    # Existing valid .txt must stay byte-identical
+                    txt.write_bytes(prior_bytes)
+                    with self.assertRaises(meetcap.IncompleteTranscriptError):
+                        self._call_router(wav, payload)
+                    self.assertEqual(txt.read_bytes(), prior_bytes)
+                    self.assertFalse(tmp_file.exists())
+
+    def test_wraps_validate_segments_value_error_as_cause(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            wav = Path(tmp) / "meeting.wav"
+            wav.write_bytes(b"\x00" * 64)
+            payload = json.dumps({"segments": [{"start": -1.0, "end": 1.0, "text": "hi"}]}).encode()
+            with self.assertRaises(meetcap.IncompleteTranscriptError) as ctx:
+                self._call_router(wav, payload)
+            self.assertIsInstance(ctx.exception.__cause__, ValueError)
+
+    def test_valid_response_writes_expected_transcript_atomically(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            wav = Path(tmp) / "meeting.wav"
+            wav.write_bytes(b"\x00" * 64)
+            payload = json.dumps(
+                {
+                    "model": "whisper-turbo",
+                    "language": "pt",
+                    "duration": 12.5,
+                    "segments": [
+                        {"start": 0.0, "end": 1.0, "text": "   "},
+                        {"start": 1.0, "end": 3.0, "text": " olá mundo "},
+                    ],
+                }
+            ).encode()
+            out = self._call_router(wav, payload)
+            txt = Path(out)
+            self.assertEqual(txt, wav.with_suffix(".txt"))
+            self.assertFalse(wav.with_suffix(".tmp").exists())
+            content = txt.read_text(encoding="utf-8")
+            self.assertIn("# Meetcap Transcript", content)
+            self.assertIn("Model: whisper-turbo (router/cuda/float16)", content)
+            self.assertIn("Language: pt", content)
+            self.assertIn("Duration: 12.5s", content)
+            self.assertIn("[00:01 → 00:03] olá mundo", content)
 
 
 if __name__ == "__main__":
