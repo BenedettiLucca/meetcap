@@ -7,6 +7,7 @@ Transcribes with faster-whisper (CUDA GPU).
 """
 
 import gc
+import math
 import os
 import queue as _queue_module
 import sys
@@ -414,6 +415,44 @@ def transcribe(wav_path):
                 vad_parameters=dict(min_silence_duration_ms=500),
             )
 
+            raw_seg_dicts = [
+                {"start": s.start, "end": s.end, "text": s.text} for s in segments
+            ]
+            try:
+                seg_dicts = transcript_segments.validate_segments(raw_seg_dicts)
+            except ValueError as exc:
+                raise IncompleteTranscriptError(
+                    f"local transcription produced invalid segments: {exc}"
+                ) from exc
+
+            if seg_dicts:
+                body_lines = transcript_segments.format_transcript_lines(seg_dicts)
+            else:
+                speech = getattr(info, "duration_after_vad", None)
+                speech_val = None
+                if isinstance(speech, (int, float)) and not isinstance(speech, bool):
+                    try:
+                        candidate_speech = float(speech)
+                    except OverflowError:
+                        candidate_speech = None
+                    if candidate_speech is not None and math.isfinite(candidate_speech):
+                        speech_val = candidate_speech
+
+                if speech_val is not None and 0.0 <= speech_val <= SILENCE_SPEECH_TOLERANCE_S:
+                    duration = info.duration
+                    body_lines = [
+                        f"No speech detected: {duration:.1f}s of audio, {speech_val:.1f}s of speech after VAD."
+                    ]
+                else:
+                    reason = (
+                        f"duration_after_vad={speech_val:.1f}s"
+                        if speech_val is not None
+                        else "duration_after_vad=unavailable"
+                    )
+                    raise IncompleteTranscriptError(
+                        f"local transcription yielded 0 valid segments (received={len(raw_seg_dicts)}, {reason})"
+                    )
+
             lines = [
                 "# Meetcap Transcript",
                 f"Date: {datetime.now().strftime('%Y-%m-%d %H:%M')}",
@@ -425,11 +464,7 @@ def transcribe(wav_path):
                 "---",
                 "",
             ]
-
-            seg_dicts = [
-                {"start": s.start, "end": s.end, "text": s.text} for s in segments
-            ]
-            lines.extend(transcript_segments.format_transcript_lines(seg_dicts))
+            lines.extend(body_lines)
 
             transcript = "\n".join(lines)
             txt_path = wav_path.with_suffix(".txt")

@@ -5,8 +5,8 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
-from types import MappingProxyType
-from unittest.mock import MagicMock, patch
+from types import MappingProxyType, SimpleNamespace
+from unittest.mock import MagicMock, Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
@@ -315,6 +315,121 @@ class TranscribeViaRouterValidationTests(unittest.TestCase):
             self.assertIn("Language: pt", content)
             self.assertIn("Duration: 12.5s", content)
             self.assertIn("[00:01 → 00:03] olá mundo", content)
+
+
+class TranscribeLocalValidationTests(unittest.TestCase):
+    """Step 4: local transcribe() validates segments, distinguishes silence, and never retries."""
+
+    def test_genuine_silence_writes_silence_transcript(self):
+        for segs, speech in [
+            ([], 0.0),
+            ([SimpleNamespace(start=0.0, end=1.0, text="   ")], 1.0),
+        ]:
+            with self.subTest(segs=len(segs), speech=speech):
+                with tempfile.TemporaryDirectory() as tmp:
+                    wav = Path(tmp) / "silent.wav"
+                    wav.write_bytes(b"\x00" * 64)
+                    info = SimpleNamespace(
+                        language="en",
+                        language_probability=0.9,
+                        duration=15.0,
+                        duration_after_vad=speech,
+                    )
+                    mock_model = Mock()
+                    mock_model.transcribe.return_value = (segs, info)
+                    with patch("faster_whisper.WhisperModel", return_value=mock_model) as cls_mock:
+                        out = meetcap.transcribe(wav)
+
+                    cls_mock.assert_called_once()
+                    txt = Path(out)
+                    self.assertEqual(txt, wav.with_suffix(".txt"))
+                    self.assertFalse(wav.with_suffix(".tmp").exists())
+                    content = txt.read_text(encoding="utf-8")
+                    self.assertIn("---", content)
+                    self.assertIn(
+                        f"No speech detected: 15.0s of audio, {speech:.1f}s of speech after VAD.",
+                        content,
+                    )
+                    self.assertEqual(transcript_segments.count_timestamped_lines(content), 0)
+
+    def test_ambiguous_empty_raises_without_writing_or_switching_models(self):
+        prior_bytes = b"# Meetcap Transcript\n---\n\n[00:00 \xe2\x86\x92 00:02] existing\n"
+        ambiguous_infos = [
+            ("speech_above_tolerance", SimpleNamespace(language="en", language_probability=0.9, duration=30.0, duration_after_vad=2.5)),
+            ("missing_duration_after_vad", SimpleNamespace(language="en", language_probability=0.9, duration=30.0)),
+            ("none_duration_after_vad", SimpleNamespace(language="en", language_probability=0.9, duration=30.0, duration_after_vad=None)),
+            ("mock_info_object", Mock(language="en", language_probability=0.9, duration=30.0)),
+            ("bool_false", SimpleNamespace(language="en", language_probability=0.9, duration=30.0, duration_after_vad=False)),
+            ("nan", SimpleNamespace(language="en", language_probability=0.9, duration=30.0, duration_after_vad=math.nan)),
+            ("inf", SimpleNamespace(language="en", language_probability=0.9, duration=30.0, duration_after_vad=math.inf)),
+            ("negative", SimpleNamespace(language="en", language_probability=0.9, duration=30.0, duration_after_vad=-0.5)),
+            ("string", SimpleNamespace(language="en", language_probability=0.9, duration=30.0, duration_after_vad="0.0")),
+        ]
+        for label, info in ambiguous_infos:
+            with self.subTest(case=label):
+                with tempfile.TemporaryDirectory() as tmp:
+                    wav = Path(tmp) / "ambiguous.wav"
+                    wav.write_bytes(b"\x00" * 64)
+                    txt = wav.with_suffix(".txt")
+                    tmp_file = wav.with_suffix(".tmp")
+
+                    mock_model = Mock()
+                    mock_model.transcribe.return_value = ([], info)
+                    with patch("faster_whisper.WhisperModel", return_value=mock_model) as cls_mock:
+                        with self.assertRaises(meetcap.IncompleteTranscriptError):
+                            meetcap.transcribe(wav)
+                    cls_mock.assert_called_once()
+                    self.assertFalse(txt.exists())
+                    self.assertFalse(tmp_file.exists())
+
+                    txt.write_bytes(prior_bytes)
+                    with patch("faster_whisper.WhisperModel", return_value=mock_model) as cls_mock:
+                        with self.assertRaises(meetcap.IncompleteTranscriptError):
+                            meetcap.transcribe(wav)
+                    cls_mock.assert_called_once()
+                    self.assertEqual(txt.read_bytes(), prior_bytes)
+                    self.assertFalse(tmp_file.exists())
+
+    def test_invalid_local_segment_wraps_value_error_and_does_not_leak_text(self):
+        secret = "LOCAL_SECRET_SPEECH"
+        with tempfile.TemporaryDirectory() as tmp:
+            wav = Path(tmp) / "bad.wav"
+            wav.write_bytes(b"\x00" * 64)
+            mock_model = Mock()
+            mock_model.transcribe.return_value = (
+                [SimpleNamespace(start=5.0, end=2.0, text=secret)],
+                SimpleNamespace(language="pt", language_probability=0.9, duration=10.0),
+            )
+            with patch("faster_whisper.WhisperModel", return_value=mock_model) as cls_mock:
+                with self.assertRaises(meetcap.IncompleteTranscriptError) as ctx:
+                    meetcap.transcribe(wav)
+            cls_mock.assert_called_once()
+            self.assertIsInstance(ctx.exception.__cause__, ValueError)
+            self.assertNotIn(secret, str(ctx.exception))
+            self.assertFalse(wav.with_suffix(".txt").exists())
+            self.assertFalse(wav.with_suffix(".tmp").exists())
+
+    def test_non_empty_local_segments_do_not_consult_duration_after_vad(self):
+        class _StrictInfo:
+            language = "en"
+            language_probability = 0.99
+            duration = 5.0
+
+            @property
+            def duration_after_vad(self):
+                raise AssertionError("duration_after_vad must not be consulted for non-empty segments")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            wav = Path(tmp) / "speech.wav"
+            wav.write_bytes(b"\x00" * 64)
+            mock_model = Mock()
+            mock_model.transcribe.return_value = (
+                [SimpleNamespace(start=0.0, end=2.0, text="hello")],
+                _StrictInfo(),
+            )
+            with patch("faster_whisper.WhisperModel", return_value=mock_model):
+                out = meetcap.transcribe(wav)
+            self.assertIn("[00:00 → 00:02] hello", Path(out).read_text(encoding="utf-8"))
 
 
 if __name__ == "__main__":
