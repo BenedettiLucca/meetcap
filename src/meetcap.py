@@ -393,6 +393,12 @@ def transcribe_via_router(wav_path):
     lines.extend(formatted_lines)
     transcript = "\n".join(lines)
     txt_path = wav_path.with_suffix(".txt")
+    _preserve_complete_transcript(
+        wav_path,
+        txt_path,
+        transcript,
+        "router response yielded no timestamped lines",
+    )
     tmp_path = wav_path.with_suffix(".tmp")
     tmp_path.write_text(transcript)
     os.replace(tmp_path, txt_path)  # atomic: crash can't leave partial txt (#37)
@@ -425,6 +431,7 @@ def transcribe(wav_path):
                     f"local transcription produced invalid segments: {exc}"
                 ) from exc
 
+            preserve_reason = "new transcript has no timestamped lines"
             if seg_dicts:
                 body_lines = transcript_segments.format_transcript_lines(seg_dicts)
             else:
@@ -440,6 +447,10 @@ def transcribe(wav_path):
 
                 if speech_val is not None and 0.0 <= speech_val <= SILENCE_SPEECH_TOLERANCE_S:
                     duration = info.duration
+                    preserve_reason = (
+                        f"retranscription yielded no speech "
+                        f"(duration_after_vad={speech_val:.1f}s)"
+                    )
                     body_lines = [
                         f"No speech detected: {duration:.1f}s of audio, {speech_val:.1f}s of speech after VAD."
                     ]
@@ -468,6 +479,7 @@ def transcribe(wav_path):
 
             transcript = "\n".join(lines)
             txt_path = wav_path.with_suffix(".txt")
+            _preserve_complete_transcript(wav_path, txt_path, transcript, preserve_reason)
             tmp_path = wav_path.with_suffix(".tmp")
             tmp_path.write_text(transcript)
             os.replace(tmp_path, txt_path)
@@ -532,6 +544,21 @@ def _is_transcript_complete(txt_path: Path) -> bool:
         return transcript_segments.count_timestamped_lines(content) >= 1
     except OSError:
         return False
+
+
+def _preserve_complete_transcript(
+    wav_path: Path, txt_path: Path, transcript: str, reason: str
+) -> None:
+    """Refuse to overwrite a complete transcript with a non-complete one.
+
+    Error messages carry the file name and reason only — never transcript text.
+    """
+    if transcript_segments.count_timestamped_lines(transcript) >= 1:
+        return
+    if _is_transcript_complete(txt_path):
+        raise IncompleteTranscriptError(
+            f"previous complete transcript preserved for {wav_path.name}: {reason}"
+        )
 
 
 def purge_old_recordings(
