@@ -432,5 +432,40 @@ class TranscribeLocalValidationTests(unittest.TestCase):
             self.assertIn("[00:00 → 00:02] hello", Path(out).read_text(encoding="utf-8"))
 
 
+class TranscriptCompletenessTests(unittest.TestCase):
+    """Step 5: _is_transcript_complete requires '---' AND >= 1 timestamped line."""
+
+    def test_header_only_plain_body_and_silence_are_incomplete(self):
+        cases = [
+            ("header_only", "# Meetcap Transcript\nDate: 2026-09-01\n---\n\n"),
+            ("plain_body", "# Meetcap Transcript\n---\nHello world\n"),
+            ("whitespace_timestamp", "# Meetcap Transcript\n---\n[00:00 → 00:01]   \n"),
+            (
+                "silence_transcript",
+                "# Meetcap Transcript\n---\n\nNo speech detected: 12.0s of audio, 0.0s of speech after VAD.\n",
+            ),
+            ("timestamp_without_separator", "[00:00 → 00:01] missing header separator\n"),
+        ]
+        for label, content in cases:
+            with self.subTest(case=label):
+                with tempfile.TemporaryDirectory() as tmp:
+                    txt = Path(tmp) / "meeting.txt"
+                    txt.write_text(content, encoding="utf-8")
+                    self.assertFalse(meetcap._is_transcript_complete(txt))
+
+    def test_separator_plus_timestamped_line_is_complete(self):
+        for line in [
+            "[00:00 → 00:01] hi",
+            "[1:39:00 → 1:39:05] over 99 minutes",
+            "[12:00:00 → 12:00:05] multi-digit hours",
+            "[100:00 → 100:05] legacy wide minutes",
+        ]:
+            with self.subTest(line=line):
+                with tempfile.TemporaryDirectory() as tmp:
+                    txt = Path(tmp) / "meeting.txt"
+                    txt.write_text(f"# Meetcap Transcript\n---\n\n{line}\n", encoding="utf-8")
+                    self.assertTrue(meetcap._is_transcript_complete(txt))
+
+
 if __name__ == "__main__":
     unittest.main()

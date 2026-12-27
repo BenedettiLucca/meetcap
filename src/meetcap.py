@@ -510,8 +510,8 @@ def transcribe(wav_path):
 def _is_transcript_complete(txt_path: Path) -> bool:
     """Check whether a .txt transcript exists and is complete (#37).
 
-    A transcript is considered incomplete (resumable) if it does not exist,
-    is 0 bytes, or does not contain the '---' header separator.
+    A transcript is considered complete only if it exists, is non-empty,
+    contains the '---' header separator, and has at least one timestamped line.
     """
     try:
         if not txt_path.is_file():
@@ -519,10 +519,10 @@ def _is_transcript_complete(txt_path: Path) -> bool:
         if txt_path.stat().st_size == 0:
             return False
         content = txt_path.read_text(encoding="utf-8", errors="replace")
-        for line in content.splitlines():
-            if line.strip() == "---":
-                return True
-        return False
+        has_separator = any(line.strip() == "---" for line in content.splitlines())
+        if not has_separator:
+            return False
+        return transcript_segments.count_timestamped_lines(content) >= 1
     except OSError:
         return False
 
