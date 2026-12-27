@@ -729,3 +729,104 @@ def test_whitespace_line_does_not_match_regex() -> None:
     assert transcript_segments.TIMESTAMPED_LINE_RE.match("[00:00 → 00:01] ") is None
     assert transcript_segments.TIMESTAMPED_LINE_RE.match("[00:01 → 00:02]    ") is None
     assert transcript_segments.count_timestamped_lines(sample) == 0
+
+
+# ── Review round (PS12-D findings): propagation, atomicity, silence bounds ──
+
+
+def test_local_incomplete_error_never_switches_model(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Contract §3: an IncompleteTranscriptError propagates immediately — no silent
+    model switching, even when the error text carries a CUDA token (here through a
+    type name reported by validate_segments)."""
+    class CudaLike:  # its __name__ puts a CUDA token into the error message
+        pass
+
+    wav_path = _make_wav(tmp_path)
+    info = SimpleNamespace(language="en", language_probability=1.0, duration=1.0)
+    model = _install_local_model(
+        monkeypatch, [Mock(start=CudaLike(), end=1.0, text="x")], info
+    )
+
+    with pytest.raises(meetcap.IncompleteTranscriptError):
+        meetcap.transcribe(wav_path)
+
+    assert not wav_path.with_suffix(".txt").exists()
+    assert model.transcribe.call_count == 1, (
+        "IncompleteTranscriptError must not trigger a fallback model attempt "
+        f"(transcribe attempts={model.transcribe.call_count})"
+    )
+
+
+def test_local_negative_duration_after_vad_is_ambiguous(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Contract §2: genuine silence needs 0.0 <= duration_after_vad <= tolerance; a
+    negative value cannot confirm silence, so the result stays ambiguous."""
+    wav_path = _make_wav(tmp_path)
+    info = SimpleNamespace(
+        language="en",
+        language_probability=0.9,
+        duration=600.0,
+        duration_after_vad=-0.05,
+    )
+    _install_local_model(monkeypatch, [], info)
+
+    with pytest.raises(meetcap.IncompleteTranscriptError):
+        meetcap.transcribe(wav_path)
+    _assert_no_outputs(wav_path)
+
+
+def test_pin_router_write_is_atomic_os_replace(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Contract §4.8: the router writer keeps the .tmp + os.replace atomic write."""
+    wav_path = _make_wav(tmp_path)
+    payload = {"segments": [{"start": 0.0, "end": 1.0, "text": "hello"}]}
+    _install_router(monkeypatch, json.dumps(payload).encode("utf-8"))
+    calls: list[tuple[Path, Path]] = []
+    real_replace = meetcap.os.replace
+
+    def spying_replace(src, dst):
+        calls.append((Path(src), Path(dst)))
+        assert Path(src).exists(), "the .tmp must exist when os.replace is called"
+        return real_replace(src, dst)
+
+    monkeypatch.setattr(meetcap.os, "replace", spying_replace)
+
+    out = meetcap.transcribe_via_router(wav_path)
+
+    assert calls == [
+        (wav_path.with_suffix(".tmp"), wav_path.with_suffix(".txt"))
+    ]
+    assert Path(out) == wav_path.with_suffix(".txt")
+    assert list(tmp_path.glob("*.tmp")) == []
+
+
+def test_standalone_silence_reports_explicit_outcome(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Contract §3 standalone_transcribe_cmd: genuine silence is an explicit outcome
+    (notification + silence flag), never reported as a finished transcript."""
+    wav_path = _make_wav(tmp_path)
+    txt_path = wav_path.with_suffix(".txt")
+
+    def fake_transcribe(wav: Path) -> str:
+        txt_path.write_text(
+            "# Meetcap Transcript\nDate: x\n\n---\n\n"
+            "No speech detected: 600.0s of audio, 0.0s of speech after VAD.\n",
+            encoding="utf-8",
+        )
+        return str(txt_path)
+
+    notices: list[tuple] = []
+    monkeypatch.setattr(meetcap, "transcribe", fake_transcribe)
+    monkeypatch.setattr(meetcap, "notify", lambda *a, **k: notices.append(a))
+
+    result = meetcap.standalone_transcribe_cmd(str(wav_path))
+
+    assert result["ok"] is True and result["file"] == str(txt_path)
+    assert result.get("silence") is True
+    assert any("No speech detected" in str(call) for call in notices)
+    assert not any("Transcript done" in str(call) for call in notices)

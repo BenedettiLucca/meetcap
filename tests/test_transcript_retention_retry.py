@@ -464,3 +464,28 @@ def test_logs_never_contain_transcript_text(tmp_path, monkeypatch, capsys):
         "last_error must never carry transcript text (invariant 7)"
     assert not (tmp_path / "c.txt").exists(), \
         "an incomplete (header-only) result must not leave a transcript behind (invariant 2)"
+
+
+def test_selection_prefers_older_header_only_over_newer_complete(tmp_path, monkeypatch):
+    """Invariant 5 / §3 do_transcribe_last: a header-only transcript keeps its WAV selectable
+    (resumable) even when a newer WAV already has a complete transcript."""
+    _reset_state()
+    _patch_retry_env(tmp_path, monkeypatch)
+    old_wav, _ = make_recording(tmp_path, "old", 2.0, HEADER_ONLY)
+    new_wav, _ = make_recording(tmp_path, "new", 0.0, VALID_TXT)
+    seen = []
+
+    def _record_then_fail(w):
+        seen.append(Path(w))
+        raise RuntimeError("stop after selection")
+
+    monkeypatch.setattr(meetcap, "transcribe", _record_then_fail)
+
+    result = meetcap.do_transcribe_last()
+    _reset_state()
+
+    assert result["ok"] is False
+    assert seen == [old_wav], (
+        f"the resumable header-only WAV must be selected, not the newer complete one (got {seen})"
+    )
+    assert new_wav.exists() and old_wav.exists()

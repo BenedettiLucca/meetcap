@@ -499,7 +499,14 @@ def transcribe(wav_path):
                 for token in ["out of memory", "cuda failed", "cublas", "cudnn", "cuda"]
             )
             print(f"[WHISPER] Attempt {idx}/{len(attempts)} failed: {e}")
-            if retryable_cuda_error and idx < len(attempts):
+            # Transcript completeness contract: an ambiguous or invalid ASR result is a
+            # verdict, not a CUDA failure — never switch models silently on it, even if
+            # its message happens to carry a CUDA token (e.g. a type name).
+            if (
+                not isinstance(e, IncompleteTranscriptError)
+                and retryable_cuda_error
+                and idx < len(attempts)
+            ):
                 print("[WHISPER] Retrying with safer fallback model/device...")
                 continue
             raise
@@ -748,6 +755,9 @@ def standalone_transcribe_cmd(wav_path_str: str) -> dict:
     try:
         notify("Meetcap", "📝 Transcribing (standalone)...", wav.name)
         txt = transcribe(wav)
+        if not _is_transcript_complete(Path(txt)):
+            notify("Meetcap", "🤫 No speech detected", os.path.basename(txt))
+            return {"ok": True, "file": txt, "silence": True}
         notify("Meetcap", "✅ Transcript done", os.path.basename(txt))
         return {"ok": True, "file": txt}
     except Exception as e:
