@@ -11,6 +11,7 @@ Naming convention (mechanical RED/GREEN bookkeeping):
 All I/O stays under pytest tmp_path: no real recordings directory, no router HTTP
 call, no model load, no daemon process.
 """
+import json
 import os
 import sys
 import time
@@ -253,3 +254,213 @@ def test_post_stop_purge_preserves_header_only_wav(tmp_path):
     assert res["ok"] is True
     assert header_wav.exists(), "header-only transcript never qualifies its WAV for deletion (invariant 3)"
     assert not valid_wav.exists(), "expired WAV with a complete transcript is purged after stop"
+
+
+# ── Retry / export: do_transcribe_last, dedup, reconcile, log hygiene ──────
+
+
+def _patch_retry_env(tmp_path, monkeypatch):
+    """Common patch stack for do_transcribe_last tests; returns (jobs_path, mock_notify)."""
+    jobs_path = tmp_path / "jobs.json"
+    monkeypatch.setattr(meetcap, "RECORDINGS_DIR", tmp_path)
+    monkeypatch.setattr(meetcap, "export_jobs_path", lambda: jobs_path)
+    monkeypatch.setattr(meetcap, "save_state", Mock())
+    mock_notify = Mock()
+    monkeypatch.setattr(meetcap, "notify", mock_notify)
+    return jobs_path, mock_notify
+
+
+def test_pin_both_writers_failing_keeps_wav_retryable_and_prior_txt(tmp_path, monkeypatch):
+    """Invariant 5: both writers failing → ok False, prior .txt byte-identical, no job, WAV re-selectable."""
+    _reset_state()
+    jobs_path, _ = _patch_retry_env(tmp_path, monkeypatch)
+
+    make_recording(tmp_path, "a", 1.0, VALID_TXT)
+    b_wav, b_txt = make_recording(tmp_path, "b", 0.0, HEADER_ONLY)
+    prior_b = b_txt.read_bytes()
+
+    seen = []
+
+    def _fail(w):
+        seen.append(Path(w))
+        raise RuntimeError("model unavailable")
+
+    monkeypatch.setattr(meetcap, "transcribe", _fail)
+
+    result = meetcap.do_transcribe_last()
+    assert result["ok"] is False
+    assert "model unavailable" in result["error"]
+    assert b_txt.read_bytes() == prior_b, "failed run must leave the prior .txt byte-identical"
+    assert meetcap.load_export_jobs(jobs_path) == [], "no export job on failure (invariant 5)"
+
+    result2 = meetcap.do_transcribe_last()
+    assert result2["ok"] is False
+    assert seen == [b_wav, b_wav], "the failed WAV must remain selectable for retry"
+    _reset_state()
+
+
+def test_silence_outcome_skips_export_and_reports_it(tmp_path, monkeypatch):
+    """Invariants 4/6: genuine silence → ok + explicit 'silence' outcome, no export, notification says so."""
+    _reset_state()
+    jobs_path, mock_notify = _patch_retry_env(tmp_path, monkeypatch)
+    make_recording(tmp_path, "sil", 0.0)
+
+    def _silence(w):
+        p = Path(w).with_suffix(".txt")
+        p.write_text(SILENCE_TXT, encoding="utf-8")
+        return str(p)
+
+    monkeypatch.setattr(meetcap, "transcribe", _silence)
+
+    result = meetcap.do_transcribe_last()
+    _reset_state()
+
+    assert result["ok"] is True
+    assert result.get("silence") is True, "genuine silence must be reported as an explicit outcome"
+    assert meetcap.load_export_jobs(jobs_path) == [], "silence is never exported to the vault (invariant 4)"
+    assert any("No speech detected" in str(c) for c in mock_notify.call_args_list), \
+        "some notification must carry the silence outcome"
+
+
+def test_pin_valid_transcript_enqueues_export_once(tmp_path, monkeypatch):
+    """Invariant 6: a valid complete transcript is enqueued exactly once."""
+    _reset_state()
+    jobs_path, _ = _patch_retry_env(tmp_path, monkeypatch)
+    make_recording(tmp_path, "good", 0.0)
+
+    def _valid(w):
+        p = Path(w).with_suffix(".txt")
+        p.write_text(VALID_TXT, encoding="utf-8")
+        return str(p)
+
+    monkeypatch.setattr(meetcap, "transcribe", _valid)
+    mock_enqueue = Mock(wraps=meetcap.enqueue_export_job)
+    monkeypatch.setattr(meetcap, "enqueue_export_job", mock_enqueue)
+
+    result = meetcap.do_transcribe_last()
+    _reset_state()
+
+    assert result["ok"] is True
+    mock_enqueue.assert_called_once_with(result["file"])
+    jobs = meetcap.load_export_jobs(jobs_path)
+    assert len(jobs) == 1
+    assert jobs[0]["transcript"] == result["file"]
+
+
+def test_pin_reenqueue_of_complete_job_is_deduplicated_and_reconcile_is_idempotent(tmp_path, monkeypatch):
+    """Invariant 6: a complete job is never re-enqueued; reconcile_export_jobs leaves it untouched."""
+    _reset_state()
+    jobs_path, _ = _patch_retry_env(tmp_path, monkeypatch)
+    make_recording(tmp_path, "done", 0.0)
+
+    def _valid(w):
+        p = Path(w).with_suffix(".txt")
+        p.write_text(VALID_TXT, encoding="utf-8")
+        return str(p)
+
+    monkeypatch.setattr(meetcap, "transcribe", _valid)
+    result = meetcap.do_transcribe_last()
+    assert result["ok"] is True
+
+    # Simulate the export worker finishing the job (the worker queue is inert in tests).
+    jobs = meetcap.load_export_jobs(jobs_path)
+    assert len(jobs) == 1
+    jobs[0]["status"] = "complete"
+    jobs_path.write_text(json.dumps(jobs), encoding="utf-8")
+
+    meetcap.enqueue_export_job(result["file"])
+    meetcap.reconcile_export_jobs()
+    _reset_state()
+
+    jobs = meetcap.load_export_jobs(jobs_path)
+    assert len(jobs) == 1, "a complete job is never re-exported (invariant 6)"
+    assert jobs[0]["status"] == "complete"
+
+
+def test_header_only_result_is_not_enqueued_for_export(tmp_path, monkeypatch):
+    """Invariant 1: a header-only file is never a finished job → never enqueued for export."""
+    _reset_state()
+    jobs_path, _ = _patch_retry_env(tmp_path, monkeypatch)
+    make_recording(tmp_path, "deg", 0.0)
+
+    def _header_only(w):
+        p = Path(w).with_suffix(".txt")
+        p.write_text(HEADER_ONLY, encoding="utf-8")
+        return str(p)
+
+    monkeypatch.setattr(meetcap, "transcribe", _header_only)
+    mock_enqueue = Mock(wraps=meetcap.enqueue_export_job)
+    monkeypatch.setattr(meetcap, "enqueue_export_job", mock_enqueue)
+
+    result = meetcap.do_transcribe_last()
+    _reset_state()
+
+    assert result["ok"] is True
+    mock_enqueue.assert_not_called(), "a header-only result must not be enqueued (invariant 1)"
+    assert meetcap.load_export_jobs(jobs_path) == []
+
+
+def test_pin_retry_after_failure_then_success_exports_exactly_once(tmp_path, monkeypatch):
+    """Invariants 5/6: after a failed run, a later success exports exactly one job for the retried WAV."""
+    _reset_state()
+    jobs_path, _ = _patch_retry_env(tmp_path, monkeypatch)
+    make_recording(tmp_path, "a", 1.0, VALID_TXT)
+    _, b_txt = make_recording(tmp_path, "b", 0.0, HEADER_ONLY)
+
+    def _fail(w):
+        raise RuntimeError("model unavailable")
+
+    monkeypatch.setattr(meetcap, "transcribe", _fail)
+    r1 = meetcap.do_transcribe_last()
+    assert r1["ok"] is False
+
+    def _valid(w):
+        p = Path(w).with_suffix(".txt")
+        p.write_text(VALID_TXT, encoding="utf-8")
+        return str(p)
+
+    monkeypatch.setattr(meetcap, "transcribe", _valid)
+    r2 = meetcap.do_transcribe_last()
+    _reset_state()
+
+    assert r2["ok"] is True
+    jobs = meetcap.load_export_jobs(jobs_path)
+    assert len(jobs) == 1
+    assert jobs[0]["transcript"] == str(b_txt)
+
+
+def test_logs_never_contain_transcript_text(tmp_path, monkeypatch, capsys):
+    """Invariant 7: logs and error messages never carry transcript text (synthetic marker check)."""
+    _reset_state()
+    jobs_path, _ = _patch_retry_env(tmp_path, monkeypatch)
+
+    class _Resp:
+        def read(self):
+            return b'{"text": "SYNTH-SECRET-DO-NOT-LOG-123"}'
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+    # Real router writer against a mocked HTTP body (the autouse stub is in effect).
+    monkeypatch.setattr(meetcap, "transcribe_via_router", _REAL_ROUTER_WRITER)
+    monkeypatch.setattr("urllib.request.urlopen", lambda *a, **k: _Resp())
+
+    def _fail(w):
+        raise RuntimeError("model unavailable")
+
+    monkeypatch.setattr(meetcap, "transcribe", _fail)
+
+    make_recording(tmp_path, "c", 0.0)
+    meetcap.do_transcribe_last()
+    _reset_state()
+
+    out, err = capsys.readouterr()
+    assert "[REDACTED:secret]" not in out, "stdout must never carry transcript text (invariant 7)"
+    assert "[REDACTED:secret]" not in err, "stderr must never carry transcript text (invariant 7)"
+    assert "[REDACTED:secret]" not in str(meetcap.state.last_error or ""), \
+        "last_error must never carry transcript text (invariant 7)"
+    assert not (tmp_path / "c.txt").exists(), \
+        "an incomplete (header-only) result must not leave a transcript behind (invariant 2)"
