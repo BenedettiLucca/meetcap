@@ -467,5 +467,86 @@ class TranscriptCompletenessTests(unittest.TestCase):
                     self.assertTrue(meetcap._is_transcript_complete(txt))
 
 
+class DoTranscribeLastSilenceAndRetryTests(unittest.TestCase):
+    """Step 6: do_transcribe_last skips export on silence and preserves success/failure paths."""
+
+    def setUp(self):
+        meetcap.state.is_transcribing = False
+        meetcap.state.last_error = None
+
+    def test_silence_transcript_skips_export_and_notifies(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            wav = Path(tmp) / "meeting-silent.wav"
+            wav.write_bytes(b"\x00" * 64)
+            txt = wav.with_suffix(".txt")
+
+            def write_silence(path):
+                p = path.with_suffix(".txt")
+                p.write_text(
+                    "# Meetcap Transcript\n---\n\n"
+                    "No speech detected: 10.0s of audio, 0.0s of speech after VAD.\n",
+                    encoding="utf-8",
+                )
+                return str(p)
+
+            with patch("meetcap.RECORDINGS_DIR", Path(tmp)), \
+                 patch("meetcap.transcribe", side_effect=write_silence), \
+                 patch("meetcap.enqueue_export_job") as mock_enqueue, \
+                 patch("meetcap.notify") as mock_notify, \
+                 patch("meetcap.save_state"):
+                res = meetcap.do_transcribe_last()
+
+            self.assertEqual(res, {"ok": True, "file": str(txt), "silence": True})
+            mock_enqueue.assert_not_called()
+            mock_notify.assert_any_call("Meetcap", "🤫 No speech detected", txt.name)
+
+    def test_complete_transcript_enqueues_export_and_returns_standard_dict(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            wav = Path(tmp) / "meeting-ok.wav"
+            wav.write_bytes(b"\x00" * 64)
+            txt = wav.with_suffix(".txt")
+
+            def write_complete(path):
+                p = path.with_suffix(".txt")
+                p.write_text(
+                    "# Meetcap Transcript\n---\n\n[00:00 → 00:02] hello\n",
+                    encoding="utf-8",
+                )
+                return str(p)
+
+            with patch("meetcap.RECORDINGS_DIR", Path(tmp)), \
+                 patch("meetcap.transcribe", side_effect=write_complete), \
+                 patch("meetcap.enqueue_export_job") as mock_enqueue, \
+                 patch("meetcap.notify") as mock_notify, \
+                 patch("meetcap.save_state"):
+                res = meetcap.do_transcribe_last()
+
+            self.assertEqual(res, {"ok": True, "file": str(txt)})
+            mock_enqueue.assert_called_once_with(str(txt))
+            mock_notify.assert_any_call("Meetcap", "✅ Transcript done", txt.name)
+
+    def test_both_writers_failing_keeps_wav_retryable_and_skips_export(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            wav = Path(tmp) / "meeting-fail.wav"
+            wav.write_bytes(b"\x00" * 64)
+
+            with patch("meetcap.RECORDINGS_DIR", Path(tmp)), \
+                 patch(
+                     "meetcap.transcribe",
+                     side_effect=meetcap.IncompleteTranscriptError("0 valid segments"),
+                 ) as mock_local, \
+                 patch("meetcap.enqueue_export_job") as mock_enqueue, \
+                 patch("meetcap.notify"), \
+                 patch("meetcap.save_state"):
+                res1 = meetcap.do_transcribe_last()
+                res2 = meetcap.do_transcribe_last()
+
+            self.assertFalse(res1["ok"])
+            self.assertIn("0 valid segments", res1["error"])
+            self.assertFalse(res2["ok"])
+            self.assertEqual(mock_local.call_count, 2)
+            mock_enqueue.assert_not_called()
+
+
 if __name__ == "__main__":
     unittest.main()

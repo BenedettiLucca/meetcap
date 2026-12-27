@@ -611,6 +611,9 @@ def do_transcribe_last():
         except Exception as e:
             print(f"[WHISPER] Router path failed ({e}); falling back to in-proc")
             txt = transcribe(wav)
+        if not _is_transcript_complete(Path(txt)):
+            notify("Meetcap", "🤫 No speech detected", os.path.basename(txt))
+            return {"ok": True, "file": txt, "silence": True}
         notify("Meetcap", "✅ Transcript done", os.path.basename(txt))
         # #16: Durable export job — enqueue instead of untracked daemon thread
         enqueue_export_job(txt)
