@@ -74,7 +74,7 @@ class RetentionPurgeTests(unittest.TestCase):
     def test_purge_deletes_wav_older_than_n_days_with_complete_transcript(self):
         """WAV older than N days with complete transcript is deleted; .txt is preserved."""
         wav, txt = self._create_recording(
-            "meeting-old", age_days=10, txt_content="# Header\nDate: 2026-09-01\n---\nHello world"
+            "meeting-old", age_days=10, txt_content="# Header\nDate: 2026-09-01\n---\n[00:00 → 00:01] Hello world"
         )
         purged = meetcap.purge_old_recordings(recordings_dir=self.dir, retention_days=7)
         self.assertIn(wav, purged)
@@ -116,7 +116,7 @@ class RetentionPurgeTests(unittest.TestCase):
 
     def test_purge_logs_removed_files(self):
         """Purge prints log output for each removed file."""
-        wav, _ = self._create_recording("meeting-purge-log", age_days=10, txt_content="# H\n---\nBody")
+        wav, _ = self._create_recording("meeting-purge-log", age_days=10, txt_content="# H\n---\n[00:00 → 00:01] Body")
         with patch("sys.stdout", new_callable=io.StringIO) as mock_stdout:
             meetcap.purge_old_recordings(recordings_dir=self.dir, retention_days=7)
             output = mock_stdout.getvalue()
