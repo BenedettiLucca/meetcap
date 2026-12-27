@@ -471,6 +471,30 @@ def test_router_rejects_non_json_body(
     _assert_no_outputs(wav_path)
 
 
+@pytest.mark.parametrize(
+    "body",
+    [
+        b"[1, 2, 3]",
+        b'"just a string"',
+        b'["segments"]',  # "segments" in result is True for a list — must still be rejected
+        b'"segments"',  # substring match on a str — must still be rejected
+        b"null",
+        b"42",
+    ],
+)
+def test_router_rejects_non_mapping_body(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, body: bytes
+) -> None:
+    """Contract §3: a JSON body that is not a mapping raises IncompleteTranscriptError
+    (not TypeError) and writes nothing."""
+    wav_path = _make_wav(tmp_path)
+    _install_router(monkeypatch, body)
+
+    with pytest.raises(meetcap.IncompleteTranscriptError):
+        meetcap.transcribe_via_router(wav_path)
+    _assert_no_outputs(wav_path)
+
+
 def test_router_error_is_sanitized(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -745,6 +769,8 @@ def test_local_incomplete_error_never_switches_model(
 
     wav_path = _make_wav(tmp_path)
     info = SimpleNamespace(language="en", language_probability=1.0, duration=1.0)
+    # Pin the device so the CUDA-retry branch is live regardless of the host's env.
+    monkeypatch.setattr(meetcap, "WHISPER_DEVICE", "cuda")
     model = _install_local_model(
         monkeypatch, [Mock(start=CudaLike(), end=1.0, text="x")], info
     )

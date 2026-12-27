@@ -170,7 +170,8 @@ class ValidateSegmentsTests(unittest.TestCase):
         )
 
     def test_rejects_non_iterable_or_invalid_container(self):
-        for bad in (None, 123, "not-a-list", b"bytes", {"start": 0.0, "end": 1.0, "text": "x"}):
+        for bad in (None, 123, "not-a-list", b"bytes", bytearray(b"ab"), bytearray(),
+                    {"start": 0.0, "end": 1.0, "text": "x"}):
             with self.subTest(bad=bad):
                 with self.assertRaises(ValueError):
                     transcript_segments.validate_segments(bad)
