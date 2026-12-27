@@ -35,7 +35,9 @@ enqueued for vault export, and — under opt-in retention — can qualify its WA
 - **Valid response**: an ASR response whose segments pass `validate_segments` and leave at
   least one timestamped line after formatting.
 - **Genuine silence**: the local faster-whisper path produced zero valid segments and
-  reported `duration_after_vad` as a real finite number `<= SILENCE_SPEECH_TOLERANCE_S`.
+  reported `duration_after_vad` as a real finite number with
+  `0.0 <= duration_after_vad <= SILENCE_SPEECH_TOLERANCE_S` (a negative, boolean or
+  non-numeric value cannot confirm silence).
 - **Ambiguous output**: anything else that yields zero timestamped lines. Ambiguous output
   is never written and never counts as a conclusion.
 
@@ -74,10 +76,12 @@ enqueued for vault export, and — under opt-in retention — can qualify its WA
   `No speech detected: {duration:.1f}s of audio, {speech:.1f}s of speech after VAD.`
   (`duration = info.duration`, `speech = info.duration_after_vad`) — and returns its path;
   otherwise it raises `IncompleteTranscriptError` with nothing written. `duration_after_vad`
-  is read with `getattr(info, "duration_after_vad", None)` and only consulted when the
+  is  read with `getattr(info, "duration_after_vad", None)` and only consulted when the
   validated list is empty; a missing or non-numeric value means silence cannot be confirmed.
-  The model/device candidate loop is unchanged: an `IncompleteTranscriptError` is never a
-  retryable CUDA error, so it propagates immediately (no silent model switching).
+  The model/device candidate loop is unchanged, except that it excludes
+  `IncompleteTranscriptError` from the CUDA-retry check by type: an ambiguous result is never
+  a retryable CUDA error, so it propagates immediately (no silent model switching), even if
+  its message happens to contain a CUDA token.
 - `_is_transcript_complete(txt_path)`: unchanged file checks; True only when a `---` line
   is present **and** `count_timestamped_lines(content) >= 1`.
 - `do_transcribe_last()`: selection is unchanged (uses the new completeness). After a
@@ -85,8 +89,13 @@ enqueued for vault export, and — under opt-in retention — can qualify its WA
   case), do **not** call `enqueue_export_job`, `notify` with a body containing
   `No speech detected`, and return `{"ok": True, "file": txt, "silence": True}`. Otherwise
   behave exactly as today (notify done, `enqueue_export_job(txt)`, return `{"ok": True,
-  "file": txt}`). When both writers raise, behave exactly as today: `{"ok": False, "error":
-  str(e)}`, nothing enqueued, WAV still selectable next time.
+  file: txt}`). When both writers raise, behave exactly as today: `{"ok": False, "error":
+  str(e)}`, nothing enqueued, WAV still selectable next time. A header-only, silence or
+  whitespace-only transcript never makes its WAV "done": the WAV stays selectable even when
+  a newer WAV already has a complete transcript.
+- `standalone_transcribe_cmd(wav_path_str)`: unchanged, except that a silence transcript is
+  an explicit outcome there too — `notify` body `No speech detected` and return
+  `{"ok": True, "file": txt, "silence": True}` instead of `Transcript done`.
 - `purge_old_recordings(...)`: code unchanged; behavior changes only through
   `_is_transcript_complete`. Documented policy (README): opt-in only (`MEETCAP_RETENTION_DAYS`
   default `0` = disabled); an expired WAV is deleted only with a complete transcript, and its
