@@ -8,6 +8,7 @@ from types import MappingProxyType
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 import transcript_segments
+import meetcap
 
 
 class TimestampedLineRegexTests(unittest.TestCase):
@@ -200,6 +201,18 @@ class ValidateSegmentsTests(unittest.TestCase):
                 msg = str(ctx.exception)
                 self.assertIn("1", msg, f"Expected failing index 1 in {msg!r}")
                 self.assertNotIn(secret, msg, "Error message must not leak transcript text")
+
+
+class TranscriptionContractConstantsTests(unittest.TestCase):
+    """Contract §3 exports on meetcap: IncompleteTranscriptError and SILENCE_SPEECH_TOLERANCE_S."""
+
+    def test_incomplete_transcript_error_is_runtime_error_subclass(self):
+        self.assertTrue(issubclass(meetcap.IncompleteTranscriptError, RuntimeError))
+        err = meetcap.IncompleteTranscriptError("0 valid segments")
+        self.assertIsInstance(err, RuntimeError)
+
+    def test_silence_speech_tolerance_constant(self):
+        self.assertEqual(meetcap.SILENCE_SPEECH_TOLERANCE_S, 1.0)
 
 
 if __name__ == "__main__":

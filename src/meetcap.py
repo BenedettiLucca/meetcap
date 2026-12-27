@@ -306,6 +306,11 @@ def stop_recording():
 
 # ── Transcription ────────────────────────────────────────────────────
 ROUTER_TRANSCRIBE_URL = "http://127.0.0.1:8090/v1/audio/transcriptions"
+SILENCE_SPEECH_TOLERANCE_S = 1.0
+
+
+class IncompleteTranscriptError(RuntimeError):
+    """Raised when an ASR response fails validation or yields no usable transcript."""
 
 
 def transcribe_via_router(wav_path):
