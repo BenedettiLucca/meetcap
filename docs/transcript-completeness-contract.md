@@ -144,3 +144,60 @@ and L117-124 (`test_purge_logs_removed_files`) use a non-timestamped body (`Hell
 `Body`) as their "complete transcript". Under this contract those bodies are header-only
 transcripts and must not qualify. The two `txt_content` literals are corrected to carry a
 timestamped line; assertions are unchanged. All other existing tests stay as they are.
+
+## 7. Retranscription guard (S04B — last integrity gate)
+
+Scope: the same two writers and their callers, on top of the integrated contract. Base for
+this section: `ps12/integration` at `2a4ebb7`. Nothing here adds automatic removal of any
+file; the retention policy of section 3 is unchanged.
+
+### 7.1 Rule
+
+A **complete transcript is never replaced by a non-complete one.** Immediately before the
+atomic write, each writer decides whether the new transcript is complete
+(`transcript_segments.count_timestamped_lines(transcript) >= 1`; the header always carries the
+`---` separator). If the new transcript is **not** complete (the silence transcript) and a
+prior **complete** transcript exists at `wav_path.with_suffix(".txt")`
+(`_is_transcript_complete` is True), the writer writes nothing — no `.tmp` is created, the
+prior `.txt` stays byte-identical, the WAV stays — and raises `IncompleteTranscriptError`
+whose message names the WAV file and the reason (`previous complete transcript preserved;
+retranscription yielded no speech (duration_after_vad=…s)`) and never contains transcript text.
+
+Everything else is unchanged: a complete new transcript replaces a complete old one atomically
+(explicit re-transcription), an invalid or ambiguous response raises before any write (section
+3), and genuine silence on a recording **without** a complete prior transcript (new recording,
+or a prior header-only/silence transcript) still writes the silence transcript with the
+explicit outcome of section 3. That is the distinction: legitimate silence is a verdict about
+a recording that has no content yet; the same verdict over existing content is a
+contradiction, and the existing content wins.
+
+### 7.2 Write failures
+
+If `write_text` on the `.tmp` or `os.replace` raises `OSError`, the writer removes its own
+`.tmp` (best effort, `unlink(missing_ok=True)`), then re-raises. The prior `.txt` is never
+touched (the atomic replace never ran) and stays byte-identical. The exception propagates as
+today; callers report it as a failure.
+
+### 7.3 Callers
+
+`do_transcribe_last` and `standalone_transcribe_cmd` keep their current exception handling:
+the raise surfaces as `{"ok": False, "error": str(e)}` and the failure notification; no export
+job is enqueued; the WAV remains and stays selectable (its complete transcript is intact, so
+job selection no longer treats it as pending unless the user re-transcribes it explicitly).
+
+### 7.4 Required coverage (independent RED/GREEN tests, synthetic files only)
+
+- Complete prior transcript + local retranscription that is falsely silent (`segments=[]`,
+  `duration_after_vad` in {0.0, 0.5, 1.0}) → `IncompleteTranscriptError`; prior `.txt`
+  byte-identical; WAV present; no `.tmp`; message free of the prior transcript's text.
+- Complete prior + ambiguous (`duration_after_vad` 120.0) or invalid segment → unchanged
+  behavior (raise, byte-identical).
+- Complete prior + router degenerate response, then local raising → prior byte-identical.
+- Complete prior + write failure: `os.replace` raising `OSError`, and `write_text` raising
+  `OSError` → prior byte-identical, exception propagates, no `.tmp` left behind.
+- New recording (no prior) + silence → silence transcript written (explicit outcome) — pin.
+- Prior header-only transcript + silence → silence transcript written (prior was not complete).
+- Complete prior + complete new transcript → replaced atomically (`.tmp` + `os.replace`).
+- Lifecycle: `do_transcribe_last` and `standalone_transcribe_cmd` with complete prior and
+  falsely silent local retranscription → `ok False`, error mentions the preserved transcript,
+  no export job, WAV and `.txt` intact; no new automatic deletion anywhere.
