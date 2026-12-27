@@ -1,0 +1,137 @@
+# Transcript completeness and ASR response contract
+
+Status: accepted contract for the Meetcap transcript-integrity work (private tracking issue).
+Base: meetcap `eae876d`.
+Scope: current Python daemon only. The Rust parity milestone (meetcap#55–62) and any ASR
+model promotion (tracked separately in the private ASR evaluation backlog) are separate and must consume this document as an
+acceptance contract, not change it.
+
+## 1. Problem (verified at `eae876d`)
+
+Both transcript writers build a header that already contains the `---` separator:
+
+- `transcribe_via_router` (`src/meetcap.py` L311-361) formats `result.get("segments", [])`.
+  A successful HTTP 200 whose JSON carries only `text`, omits `segments`, or carries an
+  empty/whitespace/malformed segment list yields a transcript with zero timestamped lines.
+- `transcribe` (`src/meetcap.py` L364-434) yields the same for a silent or empty
+  `model.transcribe` result.
+- `_is_transcript_complete` (`src/meetcap.py` L437-454) returns True for any non-empty
+  file containing a `---` line, so a header-only file counts as complete for
+  `purge_old_recordings` (WAV deletion, L457-510, called at daemon startup L1041 and after
+  `stop_recording` L300) and for job selection in `do_transcribe_last` (L513-553).
+
+Consequences: an ambiguous ASR response can overwrite a previous valid transcript, can be
+enqueued for vault export, and — under opt-in retention — can qualify its WAV for deletion.
+
+## 2. Definitions
+
+- **Timestamped line**: a line matching `TIMESTAMPED_LINE_RE` (section 3). This is the
+  writer's own output format `[start → end] text` where `start`/`end` are `M:SS`,
+  `MM:SS` or `H:MM:SS` (hours of any width, e.g. `1:39:00`, `12:00:00`) and at least one
+  non-whitespace character of text follows `] `.
+- **Complete transcript**: a `.txt` that exists, is non-empty, contains a `---` line, and
+  has at least one timestamped line. Only a complete transcript may qualify a WAV for
+  retention deletion.
+- **Valid response**: an ASR response whose segments pass `validate_segments` and leave at
+  least one timestamped line after formatting.
+- **Genuine silence**: the local faster-whisper path produced zero valid segments and
+  reported `duration_after_vad` as a real finite number `<= SILENCE_SPEECH_TOLERANCE_S`.
+- **Ambiguous output**: anything else that yields zero timestamped lines. Ambiguous output
+  is never written and never counts as a conclusion.
+
+## 3. Public surface (frozen — lanes implement and test against these names)
+
+### `src/transcript_segments.py`
+
+- `TIMESTAMPED_LINE_RE` — compiled pattern. `TIMESTAMPED_LINE_RE.match(line)` is True for
+  every line produced by `format_transcript_lines` and False for the silence marker line
+  and for a line whose text part is whitespace-only. Timestamp grammar per segment 2.
+- `count_timestamped_lines(text: str) -> int` — number of lines in `text` for which
+  `TIMESTAMPED_LINE_RE.match(line)` is True (raw lines, no stripping).
+- `validate_segments(segments) -> list[dict]` — each element must be a `Mapping` with
+  `start`, `end` real numbers (`int`/`float`, **not** `bool`), finite, `>= 0`, `end >= start`,
+  and `text` a `str`. Elements whose `text.strip()` is empty are **dropped** (not an error).
+  Returns `[{"start": float, "end": float, "text": str}]` with stripped text, input order
+  preserved, no text altered. Raises `ValueError` naming the first invalid element
+  (index and reason). `aggregate_segments` and `format_transcript_lines` keep their current
+  behavior.
+
+### `src/meetcap.py`
+
+- `class IncompleteTranscriptError(RuntimeError)` — raised by either writer when the
+  response is not valid. Its message carries only counts/reasons (e.g. number of segments
+  received, which field was invalid) — never response text.
+- `SILENCE_SPEECH_TOLERANCE_S = 1.0` — module constant.
+- `transcribe_via_router(wav_path)`: parse the body; a non-JSON body, a non-`Mapping` body,
+  a segment list that fails `validate_segments`, or an empty validated list all raise
+  `IncompleteTranscriptError` **before any file is created**: no `.tmp`, no new `.txt`,
+  and a pre-existing `.txt` at `wav_path.with_suffix(".txt")` is byte-identical afterwards.
+  A valid response is written exactly as today (same header lines, same atomic
+  `.tmp` + `os.replace`). Header field formatting is unchanged.
+- `transcribe(wav_path)`: `seg_dicts` go through `validate_segments` (a `ValueError` is
+  wrapped into `IncompleteTranscriptError`). If the validated list is empty: genuine
+  silence writes a **silence transcript** — the usual header, then the single body line
+  `No speech detected: {duration:.1f}s of audio, {speech:.1f}s of speech after VAD.`
+  (`duration = info.duration`, `speech = info.duration_after_vad`) — and returns its path;
+  otherwise it raises `IncompleteTranscriptError` with nothing written. `duration_after_vad`
+  is read with `getattr(info, "duration_after_vad", None)` and only consulted when the
+  validated list is empty; a missing or non-numeric value means silence cannot be confirmed.
+  The model/device candidate loop is unchanged: an `IncompleteTranscriptError` is never a
+  retryable CUDA error, so it propagates immediately (no silent model switching).
+- `_is_transcript_complete(txt_path)`: unchanged file checks; True only when a `---` line
+  is present **and** `count_timestamped_lines(content) >= 1`.
+- `do_transcribe_last()`: selection is unchanged (uses the new completeness). After a
+  writer returns `txt`: if `_is_transcript_complete(Path(txt))` is False (the silence
+  case), do **not** call `enqueue_export_job`, `notify` with a body containing
+  `No speech detected`, and return `{"ok": True, "file": txt, "silence": True}`. Otherwise
+  behave exactly as today (notify done, `enqueue_export_job(txt)`, return `{"ok": True,
+  "file": txt}`). When both writers raise, behave exactly as today: `{"ok": False, "error":
+  str(e)}`, nothing enqueued, WAV still selectable next time.
+- `purge_old_recordings(...)`: code unchanged; behavior changes only through
+  `_is_transcript_complete`. Documented policy (README): opt-in only (`MEETCAP_RETENTION_DAYS`
+  default `0` = disabled); an expired WAV is deleted only with a complete transcript, and its
+  `.txt` is preserved.
+
+## 4. Invariants (acceptance for any implementation, Python now, Rust later)
+
+1. A header-only transcript is never a conclusion: it is not complete, never qualifies a WAV
+   for deletion, and is never treated as a finished job.
+2. Ambiguous or invalid ASR output never creates, replaces or truncates a transcript file.
+   A previous valid transcript survives byte-identical.
+3. A WAV is never removed on the basis of an empty, whitespace-only, header-only or
+   silence transcript. Retention stays default-off; opt-in deletion requires a complete
+   transcript and an expired mtime.
+4. Genuine silence gets an explicit outcome (silence transcript + notification), never an
+   automatic deletion and never a vault export.
+5. Failures stay visible and retryable by user action: an ambiguous result raises, the WAV
+   remains selectable, and no automatic retry loop is introduced (transcription stays
+   command-triggered; the only automatic calls are the existing purge and export reconcile).
+6. No duplicate export: a transcript is enqueued only after a complete write; the existing
+   `enqueue_export_job` dedup and `reconcile_export_jobs` semantics are preserved.
+7. Logs and error messages never contain transcript text; they carry file names, counts and
+   reasons only.
+8. Timestamps, atomic writes and the transcript line format are unchanged; existing valid
+   notes and transcripts stay compatible (`>99 min` lines like `[1:39:00 → 1:39:05]` remain
+   complete).
+
+## 5. Required coverage (synthetic files and mocked responses only)
+
+- Router writer: text-only 200, missing segments, empty segments, whitespace-only segments,
+  malformed times (missing key, non-numeric, NaN, negative, `end < start`, boolean,
+  non-string text, non-mapping segment), partial failure (valid + invalid mix), non-JSON
+  body, prior valid transcript preserved, valid write, overlap, `>99 min` and multi-digit
+  hour lines.
+- Local writer: genuine silence, empty-with-speech (ambiguous), missing `duration_after_vad`,
+  whitespace-only segments, overlap, `>99 min`, replacement of a previous partial file.
+- Lifecycle: retention default-off, opt-in preservation of incomplete results, valid
+  expiry follows the documented policy, purge on daemon startup and after stop, retry
+  selection after a failed/ambiguous run, no export for silence or failure, single export
+  for a valid transcript across re-run and reconcile, sanitized logs.
+
+## 6. Frozen test adjudication
+
+`tests/test_retention.py` fixtures at L74-82 (`test_purge_deletes_wav_older_than_n_days_with_complete_transcript`)
+and L117-124 (`test_purge_logs_removed_files`) use a non-timestamped body (`Hello world`,
+`Body`) as their "complete transcript". Under this contract those bodies are header-only
+transcripts and must not qualify. The two `txt_content` literals are corrected to carry a
+timestamped line; assertions are unchanged. All other existing tests stay as they are.
