@@ -458,9 +458,9 @@ def test_logs_never_contain_transcript_text(tmp_path, monkeypatch, capsys):
     _reset_state()
 
     out, err = capsys.readouterr()
-    assert "[REDACTED:secret]" not in out, "stdout must never carry transcript text (invariant 7)"
-    assert "[REDACTED:secret]" not in err, "stderr must never carry transcript text (invariant 7)"
-    assert "[REDACTED:secret]" not in str(meetcap.state.last_error or ""), \
+    assert "SYNTH-SECRET-DO-NOT-LOG-123" not in out, "stdout must never carry transcript text (invariant 7)"
+    assert "SYNTH-SECRET-DO-NOT-LOG-123" not in err, "stderr must never carry transcript text (invariant 7)"
+    assert "SYNTH-SECRET-DO-NOT-LOG-123" not in str(meetcap.state.last_error or ""), \
         "last_error must never carry transcript text (invariant 7)"
     assert not (tmp_path / "c.txt").exists(), \
         "an incomplete (header-only) result must not leave a transcript behind (invariant 2)"
