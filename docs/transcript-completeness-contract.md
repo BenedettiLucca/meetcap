@@ -315,7 +315,9 @@ which it always created, and re-raises unchanged. No pre-existing file is ever r
 moved or deleted by a transcription path: not a stale `<stem>.tmp` left by an older crash, not
 an input recording whose name ends in `.tmp`, not a symlink. Sections 7.2, 8.4 and 8.5 apply to
 this unique file; "no `.tmp` left behind" in tests means no `*.tmp` in the directory.
-Test hooks that intercepted the fixed path match by suffix `.tmp` instead.
+Test hooks intercept `os.fdopen` and recognise the writer's temp file by name (`*.tmp`).
+The transcript is created with the `mkstemp` mode `0o600` (owner-only; previously `0o644`
+under the usual umask) — the daemon and the exporter run as the same user.
 
 ### 9.3 Classification and re-check by `stat` only
 
@@ -356,5 +358,6 @@ content, never a separator.
   raise with `changed during transcription`; the other content stays.
 - `write_text` called with `encoding="utf-8"` (pin on the spy) — and under `LC_ALL=C`
   (`PYTHONUTF8=0`, `PYTHONCOERCECLOCALE=0`, subprocess) a valid transcript is written.
-- Padded `---` line: `count_timestamped_lines` counts nothing after it (0 for a padded-only
-  text); a transcript whose separator is padded is not complete.
+- Padded `---` line is content, not a separator: a transcript whose only `---` is padded has
+  no separator, so it is not complete, and `count_timestamped_lines` treats the text as
+  separator-less (all lines count, as in 8.1).
