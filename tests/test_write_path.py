@@ -295,7 +295,7 @@ def test_non_utf8_byte_in_name_still_transcribes(tmp_path, monkeypatch):
     """A recording name with a byte that is not valid UTF-8 (surrogate-escaped by the OS)
     must not crash the UTF-8 header write: the name is sanitized like any other
     unprintable character (§9.1)."""
-    raw_name = b"reun" + bytes([0xE9]) + b".wav"
+    raw_name = b"reun" + bytes([0xE9]) + b"one.wav"
     wav = tmp_path / os.fsdecode(raw_name)
     wav.write_bytes(b"\x00" * 1024)
     txt = wav.with_suffix(".txt")
