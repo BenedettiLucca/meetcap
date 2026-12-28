@@ -15,8 +15,17 @@ TIMESTAMPED_LINE_RE = re.compile(rf"^\[{_TS_PART} → {_TS_PART}\] .*\S.*$")
 
 
 def count_timestamped_lines(text: str) -> int:
-    """Count raw lines in text matching TIMESTAMPED_LINE_RE (no stripping)."""
-    return sum(1 for line in text.splitlines() if TIMESTAMPED_LINE_RE.match(line))
+    """Count raw timestamped lines in the body (after the first '---' separator).
+
+    When text contains no '---' line, all lines are counted so body-only inputs
+    such as formatted segment lines still work.
+    """
+    lines = text.splitlines()
+    for idx, line in enumerate(lines):
+        if line.strip() == "---":
+            lines = lines[idx + 1 :]
+            break
+    return sum(1 for line in lines if TIMESTAMPED_LINE_RE.match(line))
 
 
 def _validate_time_field(seg: Mapping, field: str, idx: int) -> float:
