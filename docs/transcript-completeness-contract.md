@@ -201,3 +201,84 @@ job selection no longer treats it as pending unless the user re-transcribes it e
 - Lifecycle: `do_transcribe_last` and `standalone_transcribe_cmd` with complete prior and
   falsely silent local retranscription → `ok False`, error mentions the preserved transcript,
   no export job, WAV and `.txt` intact; no new automatic deletion anywhere.
+
+## 8. Guard hardening (review round 3 findings)
+
+Scope: the same two writers, on top of section 7 (base `f9c9945`). Five demonstrated findings
+motivate it: a complete-but-unreadable prior was overwritten (fail-open); a transcript written
+between the guard and the write was overwritten (check-then-act race); a recording name
+containing a line break that mimics a timestamped line made a *silence* transcript count as
+complete (header treated as content); the failure cleanup deleted a pre-existing file that
+happened to sit at the `.tmp` path; and a non-`OSError` from `write_text` (e.g.
+`UnicodeEncodeError` under a non-UTF-8 locale) left the `.tmp` behind.
+
+### 8.1 Completeness counts the body only
+
+`transcript_segments.count_timestamped_lines(text)` counts matching lines **after the first
+line that is exactly `---`**; when the text has no separator, all lines count (body-only
+inputs such as formatted lines keep working). The header — title, `Date:`, `File:`, `Model:`,
+`Language:`, `Duration:` — never makes a transcript complete, whatever a file name contains.
+`_is_transcript_complete` keeps its definition (separator present and ≥ 1 timestamped line in
+the body) and its fail-safe direction for retention and job selection: unreadable or odd files
+are *not* complete and are never purged.
+
+### 8.2 Fail-closed on an unreadable prior
+
+Before writing, the writer classifies the prior `.txt` as **absent**, **incomplete** (readable,
+not complete), **complete**, or **unreadable** (exists but reading raises `OSError`). A
+non-complete new transcript is written only when the prior is absent or incomplete. Complete →
+section 7.1 unchanged. Unreadable → nothing is written and `IncompleteTranscriptError` is
+raised with `previous transcript unreadable, preserved for <wav>: <reason>`; "cannot verify"
+is never treated as "incomplete". The message never carries transcript text.
+
+### 8.3 Re-check immediately before the replace
+
+At guard time the writer records a fingerprint of the prior `.txt` — `(st_mtime_ns, st_size)`,
+or `None` when absent. Immediately before `os.replace` it recomputes the fingerprint; any
+difference, including absent → present, means another writer produced a transcript in the
+meantime: the `.tmp` is removed and `IncompleteTranscriptError("transcript changed during
+transcription, preserved for <wav>")` is raised — the other writer's content stays. This
+narrows the race to the gap between re-check and replace; two concurrent writers on one
+recording remain unsupported (the daemon's `is_transcribing` flag prevents it; running the
+standalone command against a recording the daemon is transcribing is operator error).
+
+### 8.4 Only the writer's own `.tmp` is removed
+
+Before writing, the writer notes whether `tmp_path` already exists. Failure cleanup removes
+the `.tmp` only when the writer created it. A pre-existing file at that path is never deleted
+by a transcription path.
+
+### 8.5 Cleanup on any exception, never masking it
+
+The cleanup runs for any exception raised by `write_text`, the re-check or `os.replace` (not
+only `OSError`), then the exception is re-raised unchanged. A failing cleanup (`unlink`
+raising) never replaces the original exception.
+
+### 8.6 One write path
+
+Both writers write through one private helper that performs, in order: classify prior → guard
+(section 7.1 and 8.2) → note pre-existing `.tmp` → write `.tmp` → re-check fingerprint (8.3) →
+`os.replace` → cleanup on any exception (8.4, 8.5). Transcript format, header, callers,
+retention, retry and export logic are unchanged. The separate section-7 helper may be folded
+into this one; its behavior is covered by the existing tests.
+
+### 8.7 Required coverage (RED at the base for the new behavior; pins for what already holds)
+
+- `count_timestamped_lines`: a header line that matches the pattern before `---` is not
+  counted; text without a separator counts all matching lines (pin).
+- Recording named `x\n[00:00 → 00:01] y.wav`: silence retranscription over a complete prior →
+  raise, prior byte-identical; without prior → silence transcript written and
+  `_is_transcript_complete` is False.
+- Unreadable prior (`chmod 0o000`, permissions restored in `finally`) + silence → raise with
+  `unreadable`, bytes identical, via `transcribe`, `do_transcribe_last` and
+  `standalone_transcribe_cmd`; WAV intact; no `.tmp`.
+- Race: a complete transcript appears between the guard and the write (hook `Path.write_text`
+  for the `.tmp` path to create it first) → raise with `changed during transcription`; the
+  final `.txt` holds the other writer's content; no `.tmp`.
+- Pre-existing read-only file at the `.tmp` path + write failure → that file still exists,
+  byte-identical; nothing deleted.
+- `UnicodeEncodeError` from `write_text` on the `.tmp` path → `.tmp` absent, exception
+  propagates, prior identical.
+- Cleanup failure: `os.replace` raising `OSError("disk full")` while `Path.unlink` raises →
+  the propagated error is the `disk full` one; prior identical.
+- Router path: write failure leaves no `.tmp` and the prior intact (pin from section 7).
