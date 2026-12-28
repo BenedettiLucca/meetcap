@@ -330,11 +330,11 @@ def test_pin_cleanup_failure_does_not_mask_original_error(tmp_path, monkeypatch)
     def failing_replace(_src, _dst):
         raise OSError("disk full")
 
-    def failing_unlink(self, *args, **kwargs):
+    def failing_unlink(*args, **kwargs):
         raise OSError("cleanup denied")
 
     monkeypatch.setattr(os, "replace", failing_replace)
-    monkeypatch.setattr(Path, "unlink", failing_unlink)
+    monkeypatch.setattr(os, "unlink", failing_unlink)  # the writer removes its temp file via os.unlink (§9.2)
     _install_local_model(monkeypatch, segments=VALID_MODEL_SEGMENTS, info=_make_info(0.5))
     with pytest.raises(OSError) as excinfo:
         meetcap.transcribe(wav)

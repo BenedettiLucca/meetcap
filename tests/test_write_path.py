@@ -291,6 +291,24 @@ def test_unicode_line_separators_in_name_do_not_inject_separator(tmp_path, monke
     assert sep_char not in next(line for line in lines if line.startswith("File:"))
 
 
+def test_non_utf8_byte_in_name_still_transcribes(tmp_path, monkeypatch):
+    """A recording name with a byte that is not valid UTF-8 (surrogate-escaped by the OS)
+    must not crash the UTF-8 header write: the name is sanitized like any other
+    unprintable character (§9.1)."""
+    raw_name = b"reun" + bytes([0xE9]) + b".wav"
+    wav = tmp_path / os.fsdecode(raw_name)
+    wav.write_bytes(b"\x00" * 1024)
+    txt = wav.with_suffix(".txt")
+    _install_local_model(monkeypatch, segments=VALID_MODEL_SEGMENTS, info=_make_info(0.5))
+
+    result = meetcap.transcribe(wav)
+
+    assert Path(result) == txt
+    file_line = next(line for line in txt.read_text(encoding="utf-8").splitlines() if line.startswith("File:"))
+    assert not any(0xD800 <= ord(ch) <= 0xDFFF for ch in file_line), "surrogate survived in the header"
+    assert "reun" in file_line and file_line.endswith("one.wav")
+
+
 def test_local_model_language_newline_does_not_inject_separator(tmp_path, monkeypatch):
     """The local writer takes `Language:` from the model's `info.language`; a value with an
     embedded separator must not turn a silence transcript into a complete one (§9.1)."""
