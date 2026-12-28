@@ -546,30 +546,29 @@ def _is_transcript_complete(txt_path: Path) -> bool:
         return False
 
 
-def _stat_fingerprint(txt_path: Path) -> tuple[int, int] | None:
-    """Return (st_mtime_ns, st_size) for txt_path, or None if absent."""
+_StatFingerprint = tuple[int, int, int, int]
+
+
+def _stat_fingerprint(txt_path: Path) -> _StatFingerprint | None:
+    """Return (st_dev, st_ino, st_mtime_ns, st_size) for txt_path, or None if absent."""
     try:
         st = txt_path.stat()
     except FileNotFoundError:
         return None
-    return (st.st_mtime_ns, st.st_size)
+    return (st.st_dev, st.st_ino, st.st_mtime_ns, st.st_size)
 
 
 def _classify_prior_transcript(
     txt_path: Path,
-) -> tuple[str, tuple[int, int] | None]:
+) -> tuple[str, _StatFingerprint | None]:
     """Classify prior .txt as absent, unreadable, complete, or incomplete."""
     try:
-        exists = txt_path.exists()
-    except OSError:
-        return ("unreadable", None)
-    if not exists:
-        return ("absent", None)
-    try:
         st = txt_path.stat()
-        fingerprint = (st.st_mtime_ns, st.st_size)
+    except FileNotFoundError:
+        return ("absent", None)
     except OSError:
         return ("unreadable", None)
+    fingerprint = (st.st_dev, st.st_ino, st.st_mtime_ns, st.st_size)
     try:
         content = txt_path.read_text(encoding="utf-8", errors="replace")
     except OSError:
@@ -605,7 +604,13 @@ def _write_transcript(wav_path: Path, transcript: str, reason: str) -> Path:
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as tmp_file:
             tmp_file.write(transcript)
-        if _stat_fingerprint(txt_path) != prior_fp:
+        try:
+            current_fp = _stat_fingerprint(txt_path)
+        except OSError as exc:
+            raise IncompleteTranscriptError(
+                f"previous transcript unreadable, preserved for {wav_path.name}: {exc}"
+            ) from exc
+        if current_fp != prior_fp:
             raise IncompleteTranscriptError(
                 f"transcript changed during transcription, preserved for {wav_path.name}"
             )

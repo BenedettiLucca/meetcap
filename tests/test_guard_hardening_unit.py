@@ -639,3 +639,87 @@ def test_write_transcript_under_lc_all_c_subprocess(tmp_path: Path) -> None:
     )
     assert proc.returncode == 0, proc.stderr
     assert json.loads(proc.stdout.strip().splitlines()[-1]) == {"complete": True}
+
+
+# ── Step 4 (§9.3): stat-only classification and re-check ─────────────
+
+
+def test_symlink_loop_prior_classified_unreadable_and_preserved(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    wav_path = _make_wav(tmp_path, "eloop.wav")
+    loop_txt = wav_path.with_suffix(".txt")
+    loop_txt.symlink_to(loop_txt.name)
+
+    assert meetcap._classify_prior_transcript(loop_txt) == ("unreadable", None)
+
+    _install_local_model(monkeypatch, [], _silence_info(0.0))
+    with pytest.raises(meetcap.IncompleteTranscriptError, match="unreadable"):
+        meetcap.transcribe(wav_path)
+
+    assert loop_txt.is_symlink()
+    assert list(tmp_path.glob("*.tmp")) == []
+
+
+def test_symlink_loop_appearing_during_write_raises_unreadable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    wav_path = _make_wav(tmp_path, "eloop-race.wav")
+    txt_path = wav_path.with_suffix(".txt")
+
+    _install_local_model(monkeypatch, _valid_segments(), _silence_info(3.0))
+
+    real_fdopen = meetcap.os.fdopen
+
+    def _inject_loop(fd: int, *args, **kwargs):
+        if not txt_path.is_symlink():
+            txt_path.symlink_to(txt_path.name)
+        return real_fdopen(fd, *args, **kwargs)
+
+    monkeypatch.setattr(meetcap.os, "fdopen", _inject_loop)
+
+    with pytest.raises(meetcap.IncompleteTranscriptError, match="unreadable") as exc_info:
+        meetcap.transcribe(wav_path)
+
+    assert wav_path.name in str(exc_info.value)
+    assert txt_path.is_symlink()
+    assert list(tmp_path.glob("*.tmp")) == []
+
+
+def test_same_length_utime_replacement_during_write_detected(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    wav_path = _make_wav(tmp_path, "utime-race.wav")
+    txt_path = wav_path.with_suffix(".txt")
+
+    other_complete = f"# Meetcap Transcript\n---\n[00:00 → 00:02] {CANARY}\n"
+    prefix = "# Meetcap Transcript\n---\n"
+    prior_incomplete = prefix + (" " * (len(other_complete.encode("utf-8")) - len(prefix.encode("utf-8"))))
+    assert len(prior_incomplete.encode("utf-8")) == len(other_complete.encode("utf-8"))
+
+    txt_path.write_text(prior_incomplete, encoding="utf-8")
+    st_before = txt_path.stat()
+
+    _install_local_model(monkeypatch, [], _silence_info(0.0))
+
+    real_fdopen = meetcap.os.fdopen
+    injected = False
+
+    def _replace_same_len(fd: int, *args, **kwargs):
+        nonlocal injected
+        if not injected:
+            injected = True
+            other_tmp = tmp_path / "other.staging"
+            other_tmp.write_text(other_complete, encoding="utf-8")
+            os.utime(other_tmp, ns=(st_before.st_atime_ns, st_before.st_mtime_ns))
+            os.replace(other_tmp, txt_path)
+        return real_fdopen(fd, *args, **kwargs)
+
+    monkeypatch.setattr(meetcap.os, "fdopen", _replace_same_len)
+
+    with pytest.raises(meetcap.IncompleteTranscriptError, match="changed during transcription"):
+        meetcap.transcribe(wav_path)
+
+    assert injected is True
+    assert CANARY in txt_path.read_text(encoding="utf-8")
+    assert list(tmp_path.glob("*.tmp")) == []
