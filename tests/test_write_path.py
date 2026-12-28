@@ -274,6 +274,27 @@ def test_router_model_language_newlines_do_not_inject_separator(tmp_path, monkey
     assert sum(1 for line in lines if line.startswith("Language:")) == 1
 
 
+
+def test_local_model_language_newline_does_not_inject_separator(tmp_path, monkeypatch):
+    """The local writer takes `Language:` from the model's `info.language`; a value with an
+    embedded separator must not turn a silence transcript into a complete one (§9.1)."""
+    wav = make_recording(tmp_path, "test", 1.0)
+    txt = wav.with_suffix(".txt")
+    _install_local_model(
+        monkeypatch,
+        segments=[],
+        info=_make_info(0.0, language="en\n---\n[00:00 → 00:01] x"),
+    )
+
+    meetcap.transcribe(wav)
+
+    text = txt.read_text(encoding="utf-8")
+    assert [l for l in text.splitlines() if l == "---"] == ["---"], text
+    assert "No speech detected" in text
+    assert meetcap._is_transcript_complete(txt) is False
+    language_line = next(l for l in text.splitlines() if l.startswith("Language:"))
+    assert "\n" not in language_line and language_line.endswith(")"), language_line
+
 # ── §9.2 The writer creates its own unique temporary file ───────────────────
 
 
