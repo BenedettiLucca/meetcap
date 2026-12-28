@@ -18,6 +18,8 @@ fails at base: it is misclassified and is kept here as the contract test
 
 import json
 import os
+import subprocess
+import tempfile
 import sys
 import time
 from pathlib import Path
@@ -307,6 +309,111 @@ def test_non_utf8_byte_in_name_still_transcribes(tmp_path, monkeypatch):
     file_line = next(line for line in txt.read_text(encoding="utf-8").splitlines() if line.startswith("File:"))
     assert not any(0xD800 <= ord(ch) <= 0xDFFF for ch in file_line), "surrogate survived in the header"
     assert "reun" in file_line and file_line.endswith("one.wav")
+
+
+# ── §9.1 Non-UTF-8 bytes in recording names: every entry point, under a strict UTF-8 stdout ──
+# pytest's capture replaces sys.stdout with a buffer that does not enforce errors="strict", so a
+# print() of a surrogate-escaped path only fails in a real UTF-8 process: these run in subprocesses
+# with PYTHONIOENCODING=utf-8 (strict).
+
+
+def _has_surrogate(text):
+    return any(0xD800 <= ord(ch) <= 0xDFFF for ch in text)
+
+
+def _odd_named_wav(directory):
+    return directory / os.fsdecode(b"reun" + bytes([0xE9]) + b"one.wav")
+
+
+def _run_strict_stdout(tmp_path, body):
+    wav = _odd_named_wav(tmp_path)
+    wav.write_bytes(b"\x00" * 1024)
+    code = (
+        "import json, os, sys\n"
+        "from types import SimpleNamespace\n"
+        "from unittest.mock import Mock\n"
+        "import faster_whisper, meetcap\n"
+        "m = Mock()\n"
+        + f"m.transcribe.return_value = ({body['segments']!r}, SimpleNamespace(language='en', language_probability=1.0, duration=600.0, duration_after_vad={body['vad']!r}))\n"
+        + "faster_whisper.WhisperModel = lambda *a, **k: m\n"
+        "import json as _j, urllib.request as _ur\n"
+        "class _Resp:\n"
+        "    def __enter__(self): return self\n"
+        "    def __exit__(self, *a): return False\n"
+        + f"    def read(self): return _j.dumps({body['router']!r}).encode()\n"
+        + "_ur.urlopen = lambda *a, **k: _Resp()\n"
+        "meetcap.notify = lambda *a, **k: None\n"
+        + f"meetcap.RECORDINGS_DIR = __import__('pathlib').Path({str(tmp_path)!r})\n"
+        + "meetcap.export_jobs_path = lambda: meetcap.RECORDINGS_DIR / 'jobs.json'\n"
+        "meetcap.save_state = lambda *a, **k: None\n"
+        + "wav = __import__('pathlib').Path(sys.argv[1])\n"
+        + body["call"] + "\n"
+    )
+    return subprocess.run(
+        [sys.executable, "-c", code, str(wav)],
+        cwd=Path(__file__).resolve().parents[1],
+        env={**os.environ, "TMPDIR": "/tmp", "PYTHONPATH": "src", "PYTHONIOENCODING": "utf-8", "LC_ALL": "C.UTF-8", "LANG": "C.UTF-8"},
+        capture_output=True, text=True, encoding="utf-8", errors="replace",
+    ), wav
+
+
+def test_non_utf8_name_local_transcribe_under_strict_stdout(tmp_path):
+    """Local writer + print() of the odd-named paths: a real UTF-8 process must not crash."""
+    proc, wav = _run_strict_stdout(tmp_path, {"segments": [SimpleNamespace(start=0.0, end=1.0, text="oi")], "vad": 120.0, "router": {}, "call": "print(meetcap.transcribe(wav))"})
+    assert proc.returncode == 0, proc.stderr[-600:]
+    assert "[DONE]" in proc.stdout and not _has_surrogate(proc.stdout)
+    txt = wav.with_suffix(".txt")
+    assert meetcap._is_transcript_complete(txt)
+    file_line = next(line for line in txt.read_text(encoding="utf-8").splitlines() if line.startswith("File:"))
+    assert not any(0xD800 <= ord(ch) <= 0xDFFF for ch in file_line) and file_line.endswith("one.wav")
+
+
+def test_non_utf8_name_router_writer_under_strict_stdout(tmp_path):
+    """Router multipart filename carries an odd name: the request body must still encode."""
+    proc, wav = _run_strict_stdout(tmp_path, {"segments": [], "vad": 0.0, "router": {"segments": [{"start": 0.0, "end": 1.0, "text": "oi"}], "model": "m", "language": "en"}, "call": "print(meetcap.transcribe_via_router(wav))"})
+    assert proc.returncode == 0, proc.stderr[-600:]
+    assert "[DONE via router]" in proc.stdout
+    assert meetcap._is_transcript_complete(wav.with_suffix(".txt"))
+
+
+def test_non_utf8_name_guard_message_is_printable_under_strict_stdout(tmp_path):
+    """A preserved-transcript error naming an odd-named recording must reach the caller as the
+    `ok False` outcome — the print of the message must not raise and mask it."""
+    wav = _odd_named_wav(tmp_path)
+    wav.write_bytes(b"\x00" * 1024)
+    wav.with_suffix(".txt").write_text(VALID_TXT, encoding="utf-8")
+    proc, _ = _run_strict_stdout(tmp_path, {"segments": [], "vad": 0.0, "router": {}, "call": "r = meetcap.do_transcribe_last(); print(json.dumps(r)); print(json.dumps({'prior_kept': 'CANARY-PRIOR-7391' in wav.with_suffix('.txt').read_text(encoding='utf-8')}))"})
+    assert proc.returncode == 0, proc.stderr[-600:]
+    result = json.loads(proc.stdout.strip().splitlines()[0])
+    assert result["ok"] is False and "preserved for" in result["error"]
+    assert not _has_surrogate(result["error"]) and json.loads(proc.stdout.strip().splitlines()[-1])["prior_kept"] is True
+
+
+def test_fd_is_closed_when_fdopen_fails_after_mkstemp(tmp_path, monkeypatch):
+    """§9.2: if wrapping the fresh descriptor fails, the descriptor is closed and the temp file
+    removed; the original exception propagates."""
+    wav = make_recording(tmp_path, "test", 1.0)
+    real_mkstemp = tempfile.mkstemp
+    seen = {}
+
+    def spying_mkstemp(*args, **kwargs):
+        fd, name = real_mkstemp(*args, **kwargs)
+        seen["fd"], seen["name"] = fd, name
+        return fd, name
+
+    def failing_fdopen(fd, *args, **kwargs):
+        raise MemoryError("cannot wrap descriptor")
+
+    monkeypatch.setattr(tempfile, "mkstemp", spying_mkstemp)
+    monkeypatch.setattr(os, "fdopen", failing_fdopen)
+    _install_local_model(monkeypatch, segments=VALID_MODEL_SEGMENTS, info=_make_info(0.5))
+
+    with pytest.raises(MemoryError):
+        meetcap._write_transcript(wav, VALID_TXT, "test")
+
+    with pytest.raises(OSError):
+        os.fstat(seen["fd"])  # closed
+    assert not os.path.exists(seen["name"])
 
 
 def test_local_model_language_newline_does_not_inject_separator(tmp_path, monkeypatch):
