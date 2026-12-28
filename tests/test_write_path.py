@@ -359,6 +359,48 @@ def test_broken_symlink_at_tmp_untouched(tmp_path, monkeypatch):
     assert stale.is_symlink(), "a broken symlink at the .tmp path must be left in place"
 
 
+
+def _hook_tmp_file_write(monkeypatch, on_write):
+    """Run on_write(file_object, kwargs) when the transcript writer writes its own temp file.
+
+    Since contract §9.2 the writer creates a unique temp file via mkstemp and writes through
+    os.fdopen, so a Path.write_text hook no longer intercepts it. The temp file is recognised
+    by its name (resolved through /proc) ending in '.tmp'."""
+    import os as _os
+
+    real_fdopen = _os.fdopen
+
+    def _name(fd):
+        try:
+            return _os.readlink(f"/proc/self/fd/{fd}")
+        except OSError:
+            return ""
+
+    class _Wrapped:
+        def __init__(self, inner, armed, kwargs):
+            self._inner, self._armed, self._kwargs = inner, armed, kwargs
+
+        def __enter__(self):
+            self._inner.__enter__()
+            return self
+
+        def __exit__(self, *exc):
+            return self._inner.__exit__(*exc)
+
+        def write(self, data):
+            if self._armed:
+                self._armed = False
+                on_write(self._inner, self._kwargs)
+            return self._inner.write(data)
+
+        def __getattr__(self, name):
+            return getattr(self._inner, name)
+
+    def _fdopen(fd, *args, **kwargs):
+        return _Wrapped(real_fdopen(fd, *args, **kwargs), _name(fd).endswith(".tmp"), kwargs)
+
+    monkeypatch.setattr(_os, "fdopen", _fdopen)
+
 # ── §9.3 Classification and re-check by stat only ───────────────────────────
 
 
@@ -391,21 +433,14 @@ def test_same_length_replacement_during_write_is_preserved(tmp_path, monkeypatch
     wav = make_recording(tmp_path, "test", 1.0, prior)
     txt = wav.with_suffix(".txt")
 
-    real_write_text = Path.write_text
-    fired = False
+    def other_writer(_tmp_file, _kwargs):
+        st = txt.stat()
+        sibling = txt.with_suffix(".other-writer")
+        sibling.write_text(OTHER_WRITER_TXT, encoding="utf-8")
+        os.replace(sibling, txt)
+        os.utime(txt, ns=(st.st_atime_ns, st.st_mtime_ns))
 
-    def hook(self, data, *args, **kwargs):
-        nonlocal fired
-        if not fired and self.suffix == ".tmp":
-            fired = True
-            st = txt.stat()
-            sibling = txt.with_suffix(".other-writer")
-            sibling.write_text(OTHER_WRITER_TXT, encoding="utf-8")
-            os.replace(sibling, txt)
-            os.utime(txt, ns=(st.st_atime_ns, st.st_mtime_ns))
-        return real_write_text(self, data, *args, **kwargs)
-
-    monkeypatch.setattr(Path, "write_text", hook)
+    _hook_tmp_file_write(monkeypatch, other_writer)
     _install_local_model(monkeypatch, segments=[], info=_make_info(0.0))
 
     with pytest.raises(meetcap.IncompleteTranscriptError, match="changed during transcription"):
@@ -419,26 +454,19 @@ def test_same_length_replacement_during_write_is_preserved(tmp_path, monkeypatch
 
 
 def test_write_uses_utf8(tmp_path, monkeypatch):
-    """The transcript writer must write its temporary file with an explicit
-    encoding="utf-8" (spy on Path.write_text calls to .tmp paths)."""
+    """The transcript writer must open its temporary file with an explicit encoding="utf-8"
+    (spy on the os.fdopen call the writer uses since §9.2)."""
     wav = make_recording(tmp_path, "test", 1.0)
     txt = wav.with_suffix(".txt")
 
-    real_write_text = Path.write_text
     calls = []
-
-    def spy(self, data, *args, **kwargs):
-        if self.suffix == ".tmp":
-            calls.append(dict(kwargs))
-        return real_write_text(self, data, *args, **kwargs)
-
-    monkeypatch.setattr(Path, "write_text", spy)
+    _hook_tmp_file_write(monkeypatch, lambda _f, kwargs: calls.append(dict(kwargs)))
     _install_local_model(monkeypatch, segments=VALID_MODEL_SEGMENTS, info=_make_info(0.0))
 
     result = meetcap.transcribe(wav)
 
     assert result == str(txt)
-    assert any(c.get("encoding") == "utf-8" for c in calls)
+    assert calls and calls[0].get("encoding") == "utf-8", calls
 
 
 # ── §9.5 The separator is exactly `---` (pin) ───────────────────────────────

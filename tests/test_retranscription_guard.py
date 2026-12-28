@@ -171,6 +171,48 @@ def test_complete_prior_survives_falsely_silent_retranscription(
     assert "preserved" in str(raised), "error must mention 'preserved'"
 
 
+def _hook_tmp_file_write(monkeypatch, on_write):
+    """Run on_write(file_object) when the transcript writer writes its own temp file.
+
+    Since contract §9.2 the writer creates a unique temp file via mkstemp and writes through
+    os.fdopen, so a Path.write_text hook no longer intercepts it. The temp file is recognised
+    by its name (resolved through /proc) ending in '.tmp'."""
+    import os as _os
+
+    real_fdopen = _os.fdopen
+
+    def _name(fd):
+        try:
+            return _os.readlink(f"/proc/self/fd/{fd}")
+        except OSError:
+            return ""
+
+    class _Wrapped:
+        def __init__(self, inner, armed):
+            self._inner, self._armed = inner, armed
+
+        def __enter__(self):
+            self._inner.__enter__()
+            return self
+
+        def __exit__(self, *exc):
+            return self._inner.__exit__(*exc)
+
+        def write(self, data):
+            if self._armed:
+                self._armed = False
+                on_write(self._inner)
+            return self._inner.write(data)
+
+        def __getattr__(self, name):
+            return getattr(self._inner, name)
+
+    def _fdopen(fd, *args, **kwargs):
+        return _Wrapped(real_fdopen(fd, *args, **kwargs), _name(fd).endswith(".tmp"))
+
+    monkeypatch.setattr(_os, "fdopen", _fdopen)
+
+
 def test_pin_complete_prior_survives_ambiguous_empty(tmp_path, monkeypatch):
     """Prior VALID_TXT + duration_after_vad=120.0 → raise, bytes identical (already true)."""
     wav_path, _ = make_recording(tmp_path, "test", 1.0, VALID_TXT)
@@ -237,21 +279,16 @@ def test_complete_prior_survives_replace_oserror(tmp_path, monkeypatch):
 
 
 def test_complete_prior_survives_write_oserror(tmp_path, monkeypatch):
-    """Prior VALID_TXT + write_text OSError on .tmp → OSError propagates, bytes identical,
-    no .tmp left behind (RED at base: .tmp left behind)."""
+    """Prior VALID_TXT + write OSError on the writer's temp file → OSError propagates, bytes
+    identical, no .tmp left behind (RED at base: .tmp left behind)."""
     wav_path, _ = make_recording(tmp_path, "test", 1.0, VALID_TXT)
     txt_path = wav_path.with_suffix(".txt")
     prior_bytes = txt_path.read_bytes()
 
-    real_write_text = Path.write_text
+    def _write_oserror(tmp_file):
+        raise OSError("disk full")
 
-    def _write_text_oserror(self, text, *args, **kwargs):
-        if self.suffix == ".tmp":
-            real_write_text(self, text, *args, **kwargs)
-            raise OSError("disk full")
-        return real_write_text(self, text, *args, **kwargs)
-
-    monkeypatch.setattr(Path, "write_text", _write_text_oserror)
+    _hook_tmp_file_write(monkeypatch, _write_oserror)
     _install_local_model(
         monkeypatch,
         segments=[Mock(start=0.0, end=1.0, text="nova")],

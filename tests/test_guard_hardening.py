@@ -204,6 +204,47 @@ def test_unreadable_prior_is_preserved(tmp_path, monkeypatch, entry):
     assert txt.read_bytes() == prior, "prior .txt must be byte-identical"
 
 
+def _hook_tmp_file_write(monkeypatch, on_write):
+    """Run on_write(file_object) when the transcript writer writes its own temp file.
+
+    Since contract §9.2 the writer creates a unique temp file via mkstemp and writes through
+    os.fdopen, so a Path.write_text hook no longer intercepts it. The temp file is recognised
+    by its name (resolved through /proc) ending in '.tmp'."""
+    import os as _os
+
+    real_fdopen = _os.fdopen
+
+    def _name(fd):
+        try:
+            return _os.readlink(f"/proc/self/fd/{fd}")
+        except OSError:
+            return ""
+
+    class _Wrapped:
+        def __init__(self, inner, armed):
+            self._inner, self._armed = inner, armed
+
+        def __enter__(self):
+            self._inner.__enter__()
+            return self
+
+        def __exit__(self, *exc):
+            return self._inner.__exit__(*exc)
+
+        def write(self, data):
+            if self._armed:
+                self._armed = False
+                on_write(self._inner)
+            return self._inner.write(data)
+
+        def __getattr__(self, name):
+            return getattr(self._inner, name)
+
+    def _fdopen(fd, *args, **kwargs):
+        return _Wrapped(real_fdopen(fd, *args, **kwargs), _name(fd).endswith(".tmp"))
+
+    monkeypatch.setattr(_os, "fdopen", _fdopen)
+
 # ── §8.3 Re-check immediately before the replace ───────────────────────────
 
 
@@ -211,15 +252,11 @@ def test_transcript_written_between_guard_and_write_is_preserved(tmp_path, monke
     """A transcript that appears between the guard and the write wins (§8.3)."""
     wav = make_recording(tmp_path, "test", 1.0)
     txt = wav.with_suffix(".txt")
-    real_write_text = Path.write_text
+    def other_writer(_tmp_file):
+        # Simulate a second writer producing a transcript in the meantime.
+        txt.write_text(VALID_TXT, encoding="utf-8")
 
-    def spy_write_text(self, data, *args, **kwargs):
-        if str(self).endswith(".tmp"):
-            # Simulate a second writer producing a transcript in the meantime.
-            self.with_suffix(".txt").write_text(VALID_TXT, encoding="utf-8")
-        return real_write_text(self, data, *args, **kwargs)
-
-    monkeypatch.setattr(Path, "write_text", spy_write_text)
+    _hook_tmp_file_write(monkeypatch, other_writer)
     _install_local_model(monkeypatch, segments=[], info=_make_info(0.0))
     with pytest.raises(
         meetcap.IncompleteTranscriptError, match="changed during transcription"
@@ -233,18 +270,22 @@ def test_transcript_written_between_guard_and_write_is_preserved(tmp_path, monke
 
 
 def test_preexisting_tmp_file_is_not_deleted_on_write_failure(tmp_path, monkeypatch):
-    """A pre-existing file at the .tmp path must survive a write failure (§8.4)."""
-    assert os.geteuid() != 0, "root can write 0o444 files, so no PermissionError"
+    """A pre-existing file at the legacy .tmp path must survive a write failure (§8.4, §9.2)."""
     wav = make_recording(tmp_path, "test", 1.0)
     old_tmp = wav.with_suffix(".tmp")
     old_tmp.write_text(OLD_TMP_CONTENT, encoding="utf-8")
     prior_bytes = old_tmp.read_bytes()
-    os.chmod(old_tmp, 0o444)
+
+    def failing_write(_tmp_file):
+        raise OSError("disk full")
+
+    _hook_tmp_file_write(monkeypatch, failing_write)
     _install_local_model(monkeypatch, segments=VALID_MODEL_SEGMENTS, info=_make_info(0.5))
-    with pytest.raises(PermissionError):
+    with pytest.raises(OSError, match="disk full"):
         meetcap.transcribe(wav)
     assert old_tmp.exists(), "pre-existing .tmp must not be deleted by a failure"
     assert old_tmp.read_bytes() == prior_bytes
+    assert list(tmp_path.glob("*.tmp")) == [old_tmp], "only the pre-existing .tmp remains"
 
 
 # ── §8.5 Cleanup on any exception, never masking it ───────────────────────
@@ -255,16 +296,10 @@ def test_unicode_encode_error_leaves_no_tmp(tmp_path, monkeypatch):
     wav = make_recording(tmp_path, "test", 1.0, VALID_TXT)
     txt = wav.with_suffix(".txt")
     prior = txt.read_bytes()
-    real_write_text = Path.write_text
+    def failing_write(tmp_file):
+        raise UnicodeEncodeError("ascii", "x", 0, 1, "ordinal not in range")
 
-    def failing_write_text(self, data, *args, **kwargs):
-        if str(self).endswith(".tmp"):
-            with open(self, "w", encoding="utf-8"):
-                pass  # the writer's .tmp file exists
-            raise UnicodeEncodeError("ascii", "x", 0, 1, "ordinal not in range")
-        return real_write_text(self, data, *args, **kwargs)
-
-    monkeypatch.setattr(Path, "write_text", failing_write_text)
+    _hook_tmp_file_write(monkeypatch, failing_write)
     _install_local_model(monkeypatch, segments=VALID_MODEL_SEGMENTS, info=_make_info(0.5))
     with pytest.raises(UnicodeEncodeError):
         meetcap.transcribe(wav)

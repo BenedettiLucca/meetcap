@@ -827,9 +827,10 @@ def test_pin_router_write_is_atomic_os_replace(
 
     out = meetcap.transcribe_via_router(wav_path)
 
-    assert calls == [
-        (wav_path.with_suffix(".tmp"), wav_path.with_suffix(".txt"))
-    ]
+    assert len(calls) == 1
+    (src, dst), = calls
+    assert Path(src).parent == tmp_path and Path(src).suffix == ".tmp"  # writer's own temp file (§9.2)
+    assert Path(dst) == wav_path.with_suffix(".txt")
     assert Path(out) == wav_path.with_suffix(".txt")
     assert list(tmp_path.glob("*.tmp")) == []
 
