@@ -391,6 +391,32 @@ def test_non_utf8_name_guard_message_is_printable_under_strict_stdout(tmp_path):
     assert not _has_surrogate(result["error"]) and tail["prior_kept"] is True
 
 
+def test_retention_print_for_non_utf8_name_under_strict_stdout(tmp_path):
+    """Review round 3d NIT: purging an expired, odd-named recording must not abort the retention
+    loop on the print of its name (opt-in retention, strict UTF-8 stdout)."""
+    wav = _odd_named_wav(tmp_path)
+    wav.write_bytes(b"\x00" * 1024)
+    wav.with_suffix(".txt").write_text(VALID_TXT, encoding="utf-8")
+    old = time.time() - 100 * 86400
+    os.utime(wav, (old, old))
+    code = (
+        "import json, os, sys\n"
+        "import meetcap\n"
+        "meetcap.notify = lambda *a, **k: None\n"
+        "purged = meetcap.purge_old_recordings(__import__('pathlib').Path(sys.argv[1]), 7)\n"
+        "print('RESULT', json.dumps([p if isinstance(p, str) else p.name for p in purged]))\n"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", code, str(tmp_path)],
+        cwd=Path(__file__).resolve().parents[1],
+        env={**os.environ, "TMPDIR": "/tmp", "PYTHONPATH": "src", "PYTHONIOENCODING": "utf-8", "LC_ALL": "C.UTF-8", "LANG": "C.UTF-8"},
+        capture_output=True, text=True, encoding="utf-8", errors="replace",
+    )
+    assert proc.returncode == 0, proc.stderr[-600:]
+    assert "[RETENTION] Purged" in proc.stdout and not _has_surrogate(proc.stdout)
+    assert not wav.exists() and json.loads(proc.stdout.split("RESULT ", 1)[1]) == [wav.name]
+
+
 def test_fd_is_closed_when_fdopen_fails_after_mkstemp(tmp_path, monkeypatch):
     """§9.2: if wrapping the fresh descriptor fails, the descriptor is closed and the temp file
     removed; the original exception propagates."""

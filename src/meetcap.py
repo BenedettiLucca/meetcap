@@ -689,9 +689,9 @@ def purge_old_recordings(
             wav.unlink()
             purged.append(wav)
             age_days = (now - mtime) / 86400.0
-            print(f"[RETENTION] Purged {wav.name} (age: {age_days:.1f} days)")
+            print(f"[RETENTION] Purged {_header_field(wav.name)} (age: {age_days:.1f} days)")
         except OSError as e:
-            print(f"[RETENTION] Failed to remove {wav.name}: {e}")
+            print(f"[RETENTION] Failed to remove {_header_field(wav.name)}: {e}")
 
     return purged
 

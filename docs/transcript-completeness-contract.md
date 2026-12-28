@@ -304,7 +304,9 @@ the recording name (`File:`), the model identifier (`Model:`) and the language
 treats as a line break — `\r`, `\n`, the other control characters (Unicode category `Cc`) and
 the line/paragraph separators U+2028/U+2029 (`Zl`, `Zp`) — with a space, and likewise the
 surrogates (`Cs`) that a name with non-UTF-8 bytes yields (they cannot be written to a UTF-8
-stream at all). The first line equal to `---` in a transcript
+stream at all). The same helper is used wherever a recording is named in a message, on stdout, in the
+router's multipart header, or in the retention log lines (`purge_old_recordings` changes only its
+log output, not its decisions). The first line equal to `---` in a transcript
 is therefore always the separator the writer emitted, whatever the file name or the ASR
 response contained.
 
