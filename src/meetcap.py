@@ -537,7 +537,7 @@ def _is_transcript_complete(txt_path: Path) -> bool:
         if txt_path.stat().st_size == 0:
             return False
         content = txt_path.read_text(encoding="utf-8", errors="replace")
-        has_separator = any(line.strip() == "---" for line in content.splitlines())
+        has_separator = any(line == "---" for line in content.splitlines())
         if not has_separator:
             return False
         return transcript_segments.count_timestamped_lines(content) >= 1
@@ -573,7 +573,7 @@ def _classify_prior_transcript(
         content = txt_path.read_text(encoding="utf-8", errors="replace")
     except OSError:
         return ("unreadable", fingerprint)
-    has_separator = any(line.strip() == "---" for line in content.splitlines())
+    has_separator = any(line == "---" for line in content.splitlines())
     if has_separator and transcript_segments.count_timestamped_lines(content) >= 1:
         return ("complete", fingerprint)
     return ("incomplete", fingerprint)

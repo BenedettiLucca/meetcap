@@ -22,7 +22,7 @@ def count_timestamped_lines(text: str) -> int:
     """
     lines = text.splitlines()
     for idx, line in enumerate(lines):
-        if line.strip() == "---":
+        if line == "---":
             lines = lines[idx + 1 :]
             break
     return sum(1 for line in lines if TIMESTAMPED_LINE_RE.match(line))

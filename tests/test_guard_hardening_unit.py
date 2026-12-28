@@ -445,3 +445,40 @@ def test_router_header_injection_sanitizes_model_and_language(
     assert "\x00" not in lines[file_idx + 2]
     assert "\x85" not in lines[file_idx + 1]
     assert meetcap.transcript_segments.count_timestamped_lines(body) == 1
+
+
+# ── Step 2 (§9.5): exact separator line ──────────────────────────────
+
+
+def test_padded_separator_is_not_treated_as_separator(tmp_path: Path) -> None:
+    assert (
+        transcript_segments.count_timestamped_lines("a\n  ---  \nno speech\n") == 0
+    )
+    # Padded "---" is content, not a separator; per §8.1 a text with no exact
+    # separator counts all timestamped lines as body-only input.
+    assert (
+        transcript_segments.count_timestamped_lines(
+            "[00:00 → 00:01] hdr\n  ---  \nno speech\n"
+        )
+        == 1
+    )
+    assert (
+        transcript_segments.count_timestamped_lines(
+            "# h\nFile: x\n\n---\n\n[00:00 → 00:01] ok\n"
+        )
+        == 1
+    )
+
+    padded_txt = tmp_path / "padded.txt"
+    padded_txt.write_text(
+        "# Meetcap Transcript\nFile: p.wav\n\n  ---  \n\n[00:00 → 00:01] ok\n",
+        encoding="utf-8",
+    )
+    assert meetcap._is_transcript_complete(padded_txt) is False
+    state, _ = meetcap._classify_prior_transcript(padded_txt)
+    assert state == "incomplete"
+
+    crlf_txt = tmp_path / "crlf.txt"
+    crlf_txt.write_bytes(b"# H\r\n---\r\n[00:00 \xe2\x86\x92 00:01] hi\r\n")
+    assert meetcap._is_transcript_complete(crlf_txt) is True
+    assert meetcap._classify_prior_transcript(crlf_txt)[0] == "complete"
