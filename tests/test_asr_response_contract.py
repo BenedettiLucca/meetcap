@@ -715,10 +715,14 @@ def test_whitespace_text_line_is_not_complete(tmp_path: Path) -> None:
     assert meetcap._is_transcript_complete(txt_path) is False
 
 
-def test_separator_after_body_still_counts(tmp_path: Path) -> None:
+def test_separator_after_body_counts_no_body(tmp_path: Path) -> None:
+    # Contract §8.1: only lines after the first '---' separator are the body. A
+    # timestamped line placed before the separator sits in the header position and
+    # never makes a transcript complete (no writer produces this layout).
     txt_path = tmp_path / "sep_after.txt"
     txt_path.write_text("[00:00 → 00:01] hi\n---\n", encoding="utf-8")
-    assert meetcap._is_transcript_complete(txt_path) is True
+    assert meetcap._is_transcript_complete(txt_path) is False
+    assert transcript_segments.count_timestamped_lines(txt_path.read_text(encoding="utf-8")) == 0
 
 
 # ── Contract: formatter ↔ TIMESTAMPED_LINE_RE correspondence ─────────
