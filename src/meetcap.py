@@ -392,23 +392,11 @@ def transcribe_via_router(wav_path):
     ]
     lines.extend(formatted_lines)
     transcript = "\n".join(lines)
-    txt_path = wav_path.with_suffix(".txt")
-    _preserve_complete_transcript(
+    txt_path = _write_transcript(
         wav_path,
-        txt_path,
         transcript,
         "router response yielded no timestamped lines",
     )
-    tmp_path = wav_path.with_suffix(".tmp")
-    try:
-        tmp_path.write_text(transcript)
-        os.replace(tmp_path, txt_path)  # atomic: crash can't leave partial txt (#37)
-    except OSError:
-        try:
-            tmp_path.unlink(missing_ok=True)
-        except OSError:
-            pass
-        raise
     print(f"[DONE via router] {txt_path}")
     return str(txt_path)
 
@@ -485,18 +473,7 @@ def transcribe(wav_path):
             lines.extend(body_lines)
 
             transcript = "\n".join(lines)
-            txt_path = wav_path.with_suffix(".txt")
-            _preserve_complete_transcript(wav_path, txt_path, transcript, preserve_reason)
-            tmp_path = wav_path.with_suffix(".tmp")
-            try:
-                tmp_path.write_text(transcript)
-                os.replace(tmp_path, txt_path)
-            except OSError:
-                try:
-                    tmp_path.unlink(missing_ok=True)
-                except OSError:
-                    pass
-                raise
+            txt_path = _write_transcript(wav_path, transcript, preserve_reason)
             print(f"[DONE] {txt_path}")
             return str(txt_path)
         finally:
@@ -560,19 +537,74 @@ def _is_transcript_complete(txt_path: Path) -> bool:
         return False
 
 
-def _preserve_complete_transcript(
-    wav_path: Path, txt_path: Path, transcript: str, reason: str
-) -> None:
-    """Refuse to overwrite a complete transcript with a non-complete one.
+def _stat_fingerprint(txt_path: Path) -> tuple[int, int] | None:
+    """Return (st_mtime_ns, st_size) for txt_path, or None if absent."""
+    try:
+        st = txt_path.stat()
+    except FileNotFoundError:
+        return None
+    return (st.st_mtime_ns, st.st_size)
+
+
+def _classify_prior_transcript(
+    txt_path: Path,
+) -> tuple[str, tuple[int, int] | None]:
+    """Classify prior .txt as absent, unreadable, complete, or incomplete."""
+    try:
+        exists = txt_path.exists()
+    except OSError:
+        return ("unreadable", None)
+    if not exists:
+        return ("absent", None)
+    try:
+        st = txt_path.stat()
+        fingerprint = (st.st_mtime_ns, st.st_size)
+    except OSError:
+        return ("unreadable", None)
+    try:
+        content = txt_path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return ("unreadable", fingerprint)
+    has_separator = any(line.strip() == "---" for line in content.splitlines())
+    if has_separator and transcript_segments.count_timestamped_lines(content) >= 1:
+        return ("complete", fingerprint)
+    return ("incomplete", fingerprint)
+
+
+def _write_transcript(wav_path: Path, transcript: str, reason: str) -> Path:
+    """Guard and atomically write transcript to wav_path.with_suffix('.txt').
 
     Error messages carry the file name and reason only — never transcript text.
     """
-    if transcript_segments.count_timestamped_lines(transcript) >= 1:
-        return
-    if _is_transcript_complete(txt_path):
-        raise IncompleteTranscriptError(
-            f"previous complete transcript preserved for {wav_path.name}: {reason}"
-        )
+    txt_path = wav_path.with_suffix(".txt")
+    prior_state, prior_fp = _classify_prior_transcript(txt_path)
+    if transcript_segments.count_timestamped_lines(transcript) < 1:
+        if prior_state == "complete":
+            raise IncompleteTranscriptError(
+                f"previous complete transcript preserved for {wav_path.name}: {reason}"
+            )
+        if prior_state == "unreadable":
+            raise IncompleteTranscriptError(
+                f"previous transcript unreadable, preserved for {wav_path.name}: {reason}"
+            )
+
+    tmp_path = wav_path.with_suffix(".tmp")
+    tmp_preexisting = tmp_path.exists()
+    try:
+        tmp_path.write_text(transcript)
+        if _stat_fingerprint(txt_path) != prior_fp:
+            raise IncompleteTranscriptError(
+                f"transcript changed during transcription, preserved for {wav_path.name}"
+            )
+        os.replace(tmp_path, txt_path)  # atomic: crash can't leave partial txt (#37)
+    except BaseException:
+        if not tmp_preexisting:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+        raise
+    return txt_path
 
 
 def purge_old_recordings(
