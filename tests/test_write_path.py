@@ -289,10 +289,10 @@ def test_local_model_language_newline_does_not_inject_separator(tmp_path, monkey
     meetcap.transcribe(wav)
 
     text = txt.read_text(encoding="utf-8")
-    assert [l for l in text.splitlines() if l == "---"] == ["---"], text
+    assert [line for line in text.splitlines() if line == "---"] == ["---"], text
     assert "No speech detected" in text
     assert meetcap._is_transcript_complete(txt) is False
-    language_line = next(l for l in text.splitlines() if l.startswith("Language:"))
+    language_line = next(line for line in text.splitlines() if line.startswith("Language:"))
     assert "\n" not in language_line and language_line.endswith(")"), language_line
 
 # ── §9.2 The writer creates its own unique temporary file ───────────────────
