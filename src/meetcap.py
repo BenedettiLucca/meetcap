@@ -18,6 +18,7 @@ import socket
 import subprocess
 import threading
 import time
+import unicodedata
 from collections.abc import Mapping
 from datetime import datetime
 from pathlib import Path
@@ -382,9 +383,9 @@ def transcribe_via_router(wav_path):
     lines = [
         "# Meetcap Transcript",
         f"Date: {datetime.now().strftime('%Y-%m-%d %H:%M')}",
-        f"File: {wav_path.name}",
-        f"Model: {result.get('model', 'whisper-turbo')} (router/cuda/float16)",
-        f"Language: {result.get('language', '?')}",
+        f"File: {_header_field(wav_path.name)}",
+        f"Model: {_header_field(result.get('model', 'whisper-turbo'))} (router/cuda/float16)",
+        f"Language: {_header_field(result.get('language', '?'))}",
         f"Duration: {result.get('duration', 0):.1f}s",
         "",
         "---",
@@ -462,9 +463,9 @@ def transcribe(wav_path):
             lines = [
                 "# Meetcap Transcript",
                 f"Date: {datetime.now().strftime('%Y-%m-%d %H:%M')}",
-                f"File: {wav_path.name}",
-                f"Model: {model_name} ({device}/{compute_type})",
-                f"Language: {info.language} ({info.language_probability:.1%})",
+                f"File: {_header_field(wav_path.name)}",
+                f"Model: {_header_field(model_name)} ({device}/{compute_type})",
+                f"Language: {_header_field(info.language)} ({info.language_probability:.1%})",
                 f"Duration: {info.duration:.1f}s",
                 "",
                 "---",
@@ -515,6 +516,13 @@ def transcribe(wav_path):
             raise
 
     raise last_error
+
+
+def _header_field(value: object) -> str:
+    """Replace control characters (Unicode category Cc, incl. CR/LF) with spaces."""
+    return "".join(
+        " " if unicodedata.category(ch) == "Cc" else ch for ch in str(value)
+    )
 
 
 def _is_transcript_complete(txt_path: Path) -> bool:

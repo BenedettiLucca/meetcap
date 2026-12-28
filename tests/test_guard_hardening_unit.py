@@ -349,3 +349,99 @@ def test_pin_cleanup_unlink_error_does_not_mask_original_error(
         meetcap.transcribe(wav_path)
 
     assert txt_path.read_bytes() == prior_bytes
+
+
+# ── Step 1 (§9.1): single-line header fields ─────────────────────────
+
+
+@pytest.mark.parametrize(
+    "filename",
+    [
+        "x\n---\n[00:00 → 00:01] y.wav",
+        "x\n  ---  \n[00:00 → 00:01] y.wav",
+    ],
+)
+def test_header_injection_filename_preserves_priors_and_stays_incomplete(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, filename: str
+) -> None:
+    wav_path = _make_wav(tmp_path, filename)
+    txt_path = wav_path.with_suffix(".txt")
+    txt_path.write_text(COMPLETE_PRIOR_TXT, encoding="utf-8")
+    prior_bytes = txt_path.read_bytes()
+
+    _install_local_model(monkeypatch, [], _silence_info(0.0))
+
+    with pytest.raises(meetcap.IncompleteTranscriptError) as exc_info:
+        meetcap.transcribe(wav_path)
+    assert "previous complete transcript preserved" in str(exc_info.value)
+    assert CANARY not in str(exc_info.value)
+    assert txt_path.read_bytes() == prior_bytes
+    assert list(tmp_path.glob("*.tmp")) == []
+
+    if os.geteuid() != 0:
+        txt_path.chmod(0o000)
+        try:
+            with pytest.raises(meetcap.IncompleteTranscriptError) as exc_info:
+                meetcap.transcribe(wav_path)
+        finally:
+            txt_path.chmod(0o644)
+        assert "unreadable" in str(exc_info.value)
+        assert txt_path.read_bytes() == prior_bytes
+
+    txt_path.unlink()
+    jobs_path = tmp_path / "jobs.json"
+    monkeypatch.setattr(meetcap, "RECORDINGS_DIR", tmp_path)
+    monkeypatch.setattr(meetcap, "export_jobs_path", lambda: jobs_path)
+    monkeypatch.setattr(
+        meetcap,
+        "transcribe_via_router",
+        lambda w: (_ for _ in ()).throw(RuntimeError("router down")),
+    )
+    monkeypatch.setattr(meetcap, "notify", lambda *a, **k: None)
+    monkeypatch.setattr(meetcap, "save_state", lambda *a, **k: None)
+    meetcap.state.is_transcribing = False
+    meetcap.state.last_error = None
+
+    result = meetcap.do_transcribe_last()
+    assert result["ok"] is True
+    assert result["silence"] is True
+
+    body = txt_path.read_text(encoding="utf-8")
+    lines = body.splitlines()
+    file_idx = next(i for i, line in enumerate(lines) if line.startswith("File:"))
+    assert lines[file_idx + 1].startswith("Model:")
+    assert sum(1 for line in lines if line == "---") == 1
+    assert meetcap._is_transcript_complete(txt_path) is False
+    assert not jobs_path.exists() or meetcap.load_export_jobs(jobs_path) == []
+
+    old_ts = 100 * 86400
+    os.utime(wav_path, (old_ts, old_ts))
+    purged = meetcap.purge_old_recordings(recordings_dir=tmp_path, retention_days=7)
+    assert wav_path not in purged
+    assert wav_path.exists()
+
+
+def test_router_header_injection_sanitizes_model_and_language(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    wav_path = _make_wav(tmp_path, "router-inject.wav")
+    payload = {
+        "model": "m\n---\n[00:00 → 00:01] fake\r\x85x",
+        "language": "en\r\n---\n[00:00 → 00:02] fake\x00y",
+        "duration": 2.0,
+        "segments": [{"start": 0.0, "end": 1.0, "text": "real line"}],
+    }
+    _install_router(monkeypatch, payload)
+
+    out = Path(meetcap.transcribe_via_router(wav_path))
+    body = out.read_text(encoding="utf-8")
+    lines = body.splitlines()
+
+    assert sum(1 for line in lines if line == "---") == 1
+    file_idx = next(i for i, line in enumerate(lines) if line.startswith("File:"))
+    assert lines[file_idx + 1].startswith("Model:")
+    assert lines[file_idx + 2].startswith("Language:")
+    assert lines[file_idx + 3].startswith("Duration:")
+    assert "\x00" not in lines[file_idx + 2]
+    assert "\x85" not in lines[file_idx + 1]
+    assert meetcap.transcript_segments.count_timestamped_lines(body) == 1
