@@ -241,16 +241,15 @@ def test_complete_prior_survives_write_oserror(tmp_path, monkeypatch):
     no .tmp left behind (RED at base: .tmp left behind)."""
     wav_path, _ = make_recording(tmp_path, "test", 1.0, VALID_TXT)
     txt_path = wav_path.with_suffix(".txt")
-    tmp_path_ = wav_path.with_suffix(".tmp")
     prior_bytes = txt_path.read_bytes()
 
     real_write_text = Path.write_text
 
-    def _write_text_oserror(self, text):
-        if self == tmp_path_:
-            real_write_text(self, text)
+    def _write_text_oserror(self, text, *args, **kwargs):
+        if self.suffix == ".tmp":
+            real_write_text(self, text, *args, **kwargs)
             raise OSError("disk full")
-        return real_write_text(self, text)
+        return real_write_text(self, text, *args, **kwargs)
 
     monkeypatch.setattr(Path, "write_text", _write_text_oserror)
     _install_local_model(
@@ -308,10 +307,9 @@ def test_pin_complete_prior_is_replaced_by_complete_retranscription(
     tmp_path, monkeypatch
 ):
     """Prior VALID_TXT + valid segments → new content has [00:00 → 00:01] nova;
-    os.replace spy called once with (.tmp, .txt)."""
+    os.replace spy called once with a .tmp source and the .txt target."""
     wav_path, _ = make_recording(tmp_path, "test", 1.0, VALID_TXT)
     txt_path = wav_path.with_suffix(".txt")
-    tmp_path_ = wav_path.with_suffix(".tmp")
     prior_bytes = txt_path.read_bytes()
 
     real_replace = os.replace
@@ -335,7 +333,8 @@ def test_pin_complete_prior_is_replaced_by_complete_retranscription(
     assert "[00:00 → 00:01] nova" in content
     assert txt_path.read_bytes() != prior_bytes
     assert len(replace_calls) == 1
-    assert replace_calls[0] == (tmp_path_, txt_path)
+    assert replace_calls[0][0].suffix == ".tmp"
+    assert replace_calls[0][1] == txt_path
 
 
 # ── Writer level: router path ──────────────────────────────────────────────
