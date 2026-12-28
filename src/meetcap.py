@@ -524,9 +524,12 @@ def _header_field(value: object) -> str:
 
     str.splitlines() breaks on Cc controls (CR, LF, VT, FF, FS, GS, RS, NEL) and on the
     Unicode line/paragraph separators U+2028/U+2029 (categories Zl, Zp); none may reach a
-    header field, or a recording name could plant a `---` line in the header."""
+    header field, or a recording name could plant a `---` line in the header. Surrogates
+    (Cs) come from names with bytes that are not valid UTF-8 and cannot be written to a
+    UTF-8 stream at all, so they are replaced as well."""
     return "".join(
-        " " if unicodedata.category(ch) in ("Cc", "Zl", "Zp") else ch for ch in str(value)
+        " " if unicodedata.category(ch) in ("Cc", "Zl", "Zp", "Cs") else ch
+        for ch in str(value)
     )
 
 
