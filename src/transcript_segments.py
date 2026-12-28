@@ -6,6 +6,85 @@ in one place. Aggregation happens at export time only; the exporter consumes the
 .txt as-is.
 """
 
+from collections.abc import Iterable, Mapping
+import math
+import re
+
+_TS_PART = r"(?:[0-9]+:[0-9]{2}:[0-9]{2}|[0-9]+:[0-9]{2})"
+TIMESTAMPED_LINE_RE = re.compile(rf"^\[{_TS_PART} → {_TS_PART}\] .*\S.*$")
+
+
+def count_timestamped_lines(text: str) -> int:
+    """Count raw timestamped lines in the body (after the first '---' separator).
+
+    When text contains no '---' line, all lines are counted so body-only inputs
+    such as formatted segment lines still work.
+    """
+    lines = text.splitlines()
+    for idx, line in enumerate(lines):
+        if line == "---":
+            lines = lines[idx + 1 :]
+            break
+    return sum(1 for line in lines if TIMESTAMPED_LINE_RE.match(line))
+
+
+def _validate_time_field(seg: Mapping, field: str, idx: int) -> float:
+    if field not in seg:
+        raise ValueError(f"segment[{idx}]: missing key '{field}'")
+    value = seg[field]
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(
+            f"segment[{idx}]: '{field}' must be a real number, got {type(value).__name__}"
+        )
+    try:
+        numeric = float(value)
+    except OverflowError as exc:
+        raise ValueError(f"segment[{idx}]: '{field}' must be finite") from exc
+    if not math.isfinite(numeric):
+        raise ValueError(f"segment[{idx}]: '{field}' must be finite")
+    if numeric < 0:
+        raise ValueError(f"segment[{idx}]: '{field}' must be >= 0")
+    return numeric
+
+
+def validate_segments(segments) -> list[dict]:
+    """Validate raw ASR segments, dropping whitespace-only entries.
+
+    Each element must be a Mapping with finite non-negative real numbers
+    (int/float, not bool) for 'start' and 'end' (end >= start), and a str
+    'text'. Elements whose stripped text is empty are dropped. Preserves input
+    order and returns [{'start': float, 'end': float, 'text': str}].
+    """
+    if isinstance(segments, (str, bytes, bytearray, Mapping)) or not isinstance(
+        segments, Iterable
+    ):
+        raise ValueError(
+            f"segments must be an iterable of mappings, got {type(segments).__name__}"
+        )
+
+    validated: list[dict] = []
+    for idx, seg in enumerate(segments):
+        if not isinstance(seg, Mapping):
+            raise ValueError(
+                f"segment[{idx}]: expected mapping, got {type(seg).__name__}"
+            )
+        start = _validate_time_field(seg, "start", idx)
+        end = _validate_time_field(seg, "end", idx)
+        if end < start:
+            raise ValueError(f"segment[{idx}]: 'end' must be >= 'start'")
+        if "text" not in seg:
+            raise ValueError(f"segment[{idx}]: missing key 'text'")
+        text = seg["text"]
+        if not isinstance(text, str):
+            raise ValueError(
+                f"segment[{idx}]: 'text' must be str, got {type(text).__name__}"
+            )
+        stripped = text.strip()
+        if not stripped:
+            continue
+        validated.append({"start": start, "end": end, "text": stripped})
+    return validated
+
 
 def aggregate_segments(segments: list[dict], gap_s: float = 0.5) -> list[dict]:
     """Merge contiguous whisper segments into sentence/turn-sized spans.

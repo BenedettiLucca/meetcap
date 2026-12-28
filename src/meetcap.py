@@ -7,6 +7,7 @@ Transcribes with faster-whisper (CUDA GPU).
 """
 
 import gc
+import math
 import os
 import queue as _queue_module
 import sys
@@ -15,8 +16,11 @@ import signal
 import shutil
 import socket
 import subprocess
+import tempfile
 import threading
 import time
+import unicodedata
+from collections.abc import Mapping
 from datetime import datetime
 from pathlib import Path
 
@@ -306,6 +310,11 @@ def stop_recording():
 
 # ── Transcription ────────────────────────────────────────────────────
 ROUTER_TRANSCRIBE_URL = "http://127.0.0.1:8090/v1/audio/transcriptions"
+SILENCE_SPEECH_TOLERANCE_S = 1.0
+
+
+class IncompleteTranscriptError(RuntimeError):
+    """Raised when an ASR response fails validation or yields no usable transcript."""
 
 
 def transcribe_via_router(wav_path):
@@ -327,7 +336,7 @@ def transcribe_via_router(wav_path):
             f'--{boundary}\r\nContent-Disposition: form-data; name="{name}"\r\n\r\n{value}\r\n'.encode()
         )
     parts.append(
-        f'--{boundary}\r\nContent-Disposition: form-data; name="file"; filename="{wav_path.name}"\r\n'
+        f'--{boundary}\r\nContent-Disposition: form-data; name="file"; filename="{_header_field(wav_path.name)}"\r\n'
         f"Content-Type: audio/wav\r\n\r\n".encode() + audio + b"\r\n"
     )
     parts.append(f"--{boundary}--\r\n".encode())
@@ -338,26 +347,59 @@ def transcribe_via_router(wav_path):
         headers={"Content-Type": f"multipart/form-data; boundary={boundary}"},
     )
     with urllib.request.urlopen(req, timeout=1800) as resp:
-        result = json.loads(resp.read())
+        raw_body = resp.read()
 
+    try:
+        result = json.loads(raw_body)
+    except (json.JSONDecodeError, UnicodeDecodeError, TypeError) as exc:
+        raise IncompleteTranscriptError(
+            f"router response is not valid JSON ({type(exc).__name__})"
+        ) from exc
+
+    if not isinstance(result, Mapping):
+        raise IncompleteTranscriptError(
+            f"router response JSON must be a mapping, got {type(result).__name__}"
+        )
+
+    if "segments" not in result:
+        raise IncompleteTranscriptError(
+            "router response yielded 0 valid segments (segments=missing)"
+        )
+
+    raw_segments = result["segments"]
+    try:
+        validated_segments = transcript_segments.validate_segments(raw_segments)
+    except ValueError as exc:
+        raise IncompleteTranscriptError(
+            f"router response has invalid segments: {exc}"
+        ) from exc
+
+    if not validated_segments:
+        raw_count = len(raw_segments) if hasattr(raw_segments, "__len__") else 0
+        raise IncompleteTranscriptError(
+            f"router response yielded 0 valid segments (received={raw_count})"
+        )
+
+    formatted_lines = transcript_segments.format_transcript_lines(validated_segments)
     lines = [
         "# Meetcap Transcript",
         f"Date: {datetime.now().strftime('%Y-%m-%d %H:%M')}",
-        f"File: {wav_path.name}",
-        f"Model: {result.get('model', 'whisper-turbo')} (router/cuda/float16)",
-        f"Language: {result.get('language', '?')}",
+        f"File: {_header_field(wav_path.name)}",
+        f"Model: {_header_field(result.get('model', 'whisper-turbo'))} (router/cuda/float16)",
+        f"Language: {_header_field(result.get('language', '?'))}",
         f"Duration: {result.get('duration', 0):.1f}s",
         "",
         "---",
         "",
     ]
-    lines.extend(transcript_segments.format_transcript_lines(result.get("segments", [])))
+    lines.extend(formatted_lines)
     transcript = "\n".join(lines)
-    txt_path = wav_path.with_suffix(".txt")
-    tmp_path = wav_path.with_suffix(".tmp")
-    tmp_path.write_text(transcript)
-    os.replace(tmp_path, txt_path)  # atomic: crash can't leave partial txt (#37)
-    print(f"[DONE via router] {txt_path}")
+    txt_path = _write_transcript(
+        wav_path,
+        transcript,
+        "router response yielded no timestamped lines",
+    )
+    print(f"[DONE via router] {_header_field(txt_path)}")
     return str(txt_path)
 
 
@@ -368,7 +410,7 @@ def transcribe(wav_path):
         print(f"[WHISPER] Loading {model_name} on {device}/{compute_type}...")
         model = WhisperModel(model_name, device=device, compute_type=compute_type)
         try:
-            print(f"[WHISPER] Transcribing {wav_path}...")
+            print(f"[WHISPER] Transcribing {_header_field(wav_path)}...")
             segments, info = model.transcribe(
                 str(wav_path),
                 beam_size=5,
@@ -376,29 +418,65 @@ def transcribe(wav_path):
                 vad_parameters=dict(min_silence_duration_ms=500),
             )
 
+            raw_seg_dicts = [
+                {"start": s.start, "end": s.end, "text": s.text} for s in segments
+            ]
+            try:
+                seg_dicts = transcript_segments.validate_segments(raw_seg_dicts)
+            except ValueError as exc:
+                raise IncompleteTranscriptError(
+                    f"local transcription produced invalid segments: {exc}"
+                ) from exc
+
+            preserve_reason = "new transcript has no timestamped lines"
+            if seg_dicts:
+                body_lines = transcript_segments.format_transcript_lines(seg_dicts)
+            else:
+                speech = getattr(info, "duration_after_vad", None)
+                speech_val = None
+                if isinstance(speech, (int, float)) and not isinstance(speech, bool):
+                    try:
+                        candidate_speech = float(speech)
+                    except OverflowError:
+                        candidate_speech = None
+                    if candidate_speech is not None and math.isfinite(candidate_speech):
+                        speech_val = candidate_speech
+
+                if speech_val is not None and 0.0 <= speech_val <= SILENCE_SPEECH_TOLERANCE_S:
+                    duration = info.duration
+                    preserve_reason = (
+                        f"retranscription yielded no speech "
+                        f"(duration_after_vad={speech_val:.1f}s)"
+                    )
+                    body_lines = [
+                        f"No speech detected: {duration:.1f}s of audio, {speech_val:.1f}s of speech after VAD."
+                    ]
+                else:
+                    reason = (
+                        f"duration_after_vad={speech_val:.1f}s"
+                        if speech_val is not None
+                        else "duration_after_vad=unavailable"
+                    )
+                    raise IncompleteTranscriptError(
+                        f"local transcription yielded 0 valid segments (received={len(raw_seg_dicts)}, {reason})"
+                    )
+
             lines = [
                 "# Meetcap Transcript",
                 f"Date: {datetime.now().strftime('%Y-%m-%d %H:%M')}",
-                f"File: {wav_path.name}",
-                f"Model: {model_name} ({device}/{compute_type})",
-                f"Language: {info.language} ({info.language_probability:.1%})",
+                f"File: {_header_field(wav_path.name)}",
+                f"Model: {_header_field(model_name)} ({_header_field(device)}/{_header_field(compute_type)})",
+                f"Language: {_header_field(info.language)} ({info.language_probability:.1%})",
                 f"Duration: {info.duration:.1f}s",
                 "",
                 "---",
                 "",
             ]
-
-            seg_dicts = [
-                {"start": s.start, "end": s.end, "text": s.text} for s in segments
-            ]
-            lines.extend(transcript_segments.format_transcript_lines(seg_dicts))
+            lines.extend(body_lines)
 
             transcript = "\n".join(lines)
-            txt_path = wav_path.with_suffix(".txt")
-            tmp_path = wav_path.with_suffix(".tmp")
-            tmp_path.write_text(transcript)
-            os.replace(tmp_path, txt_path)
-            print(f"[DONE] {txt_path}")
+            txt_path = _write_transcript(wav_path, transcript, preserve_reason)
+            print(f"[DONE] {_header_field(txt_path)}")
             return str(txt_path)
         finally:
             del model
@@ -426,7 +504,14 @@ def transcribe(wav_path):
                 for token in ["out of memory", "cuda failed", "cublas", "cudnn", "cuda"]
             )
             print(f"[WHISPER] Attempt {idx}/{len(attempts)} failed: {e}")
-            if retryable_cuda_error and idx < len(attempts):
+            # Transcript completeness contract: an ambiguous or invalid ASR result is a
+            # verdict, not a CUDA failure — never switch models silently on it, even if
+            # its message happens to carry a CUDA token (e.g. a type name).
+            if (
+                not isinstance(e, IncompleteTranscriptError)
+                and retryable_cuda_error
+                and idx < len(attempts)
+            ):
                 print("[WHISPER] Retrying with safer fallback model/device...")
                 continue
             raise
@@ -434,11 +519,26 @@ def transcribe(wav_path):
     raise last_error
 
 
+def _header_field(value: object) -> str:
+    """Replace every line-break character with a space.
+
+    str.splitlines() breaks on Cc controls (CR, LF, VT, FF, FS, GS, RS, NEL) and on the
+    Unicode line/paragraph separators U+2028/U+2029 (categories Zl, Zp); none may reach a
+    header field, or a recording name could plant a `---` line in the header. Surrogates
+    (Cs) come from names with bytes that are not valid UTF-8 and cannot be written to a
+    UTF-8 stream at all, so they are replaced as well. The same helper is used wherever the
+    writer names a recording in a message, on stdout, or in the router's multipart header."""
+    return "".join(
+        " " if unicodedata.category(ch) in ("Cc", "Zl", "Zp", "Cs") else ch
+        for ch in str(value)
+    )
+
+
 def _is_transcript_complete(txt_path: Path) -> bool:
     """Check whether a .txt transcript exists and is complete (#37).
 
-    A transcript is considered incomplete (resumable) if it does not exist,
-    is 0 bytes, or does not contain the '---' header separator.
+    A transcript is considered complete only if it exists, is non-empty,
+    contains the '---' header separator, and has at least one timestamped line.
     """
     try:
         if not txt_path.is_file():
@@ -446,12 +546,98 @@ def _is_transcript_complete(txt_path: Path) -> bool:
         if txt_path.stat().st_size == 0:
             return False
         content = txt_path.read_text(encoding="utf-8", errors="replace")
-        for line in content.splitlines():
-            if line.strip() == "---":
-                return True
-        return False
+        has_separator = any(line == "---" for line in content.splitlines())
+        if not has_separator:
+            return False
+        return transcript_segments.count_timestamped_lines(content) >= 1
     except OSError:
         return False
+
+
+_StatFingerprint = tuple[int, int, int, int]
+
+
+def _stat_fingerprint(txt_path: Path) -> _StatFingerprint | None:
+    """Return (st_dev, st_ino, st_mtime_ns, st_size) for txt_path, or None if absent."""
+    try:
+        st = txt_path.stat()
+    except FileNotFoundError:
+        return None
+    return (st.st_dev, st.st_ino, st.st_mtime_ns, st.st_size)
+
+
+def _classify_prior_transcript(
+    txt_path: Path,
+) -> tuple[str, _StatFingerprint | None]:
+    """Classify prior .txt as absent, unreadable, complete, or incomplete."""
+    try:
+        st = txt_path.stat()
+    except FileNotFoundError:
+        return ("absent", None)
+    except OSError:
+        return ("unreadable", None)
+    fingerprint = (st.st_dev, st.st_ino, st.st_mtime_ns, st.st_size)
+    try:
+        content = txt_path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return ("unreadable", fingerprint)
+    has_separator = any(line == "---" for line in content.splitlines())
+    if has_separator and transcript_segments.count_timestamped_lines(content) >= 1:
+        return ("complete", fingerprint)
+    return ("incomplete", fingerprint)
+
+
+def _write_transcript(wav_path: Path, transcript: str, reason: str) -> Path:
+    """Guard and atomically write transcript to wav_path.with_suffix('.txt').
+
+    Error messages carry the file name and reason only — never transcript text.
+    """
+    txt_path = wav_path.with_suffix(".txt")
+    prior_state, prior_fp = _classify_prior_transcript(txt_path)
+    if transcript_segments.count_timestamped_lines(transcript) < 1:
+        if prior_state == "complete":
+            raise IncompleteTranscriptError(
+                f"previous complete transcript preserved for {_header_field(wav_path.name)}: {reason}"
+            )
+        if prior_state == "unreadable":
+            raise IncompleteTranscriptError(
+                f"previous transcript unreadable, preserved for {_header_field(wav_path.name)}: {reason}"
+            )
+
+    fd, tmp_name = tempfile.mkstemp(
+        dir=txt_path.parent,
+        prefix=f"{txt_path.stem}.",
+        suffix=".tmp",
+    )
+    fd_wrapped = False
+    try:
+        tmp_file = os.fdopen(fd, "w", encoding="utf-8")
+        fd_wrapped = True  # from here on the file object owns the descriptor
+        with tmp_file:
+            tmp_file.write(transcript)
+        try:
+            current_fp = _stat_fingerprint(txt_path)
+        except OSError as exc:
+            raise IncompleteTranscriptError(
+                f"previous transcript unreadable, preserved for {_header_field(wav_path.name)}: {exc}"
+            ) from exc
+        if current_fp != prior_fp:
+            raise IncompleteTranscriptError(
+                f"transcript changed during transcription, preserved for {_header_field(wav_path.name)}"
+            )
+        os.replace(tmp_name, txt_path)  # atomic: crash can't leave partial txt (#37)
+    except BaseException:
+        if not fd_wrapped:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+    return txt_path
 
 
 def purge_old_recordings(
@@ -503,9 +689,9 @@ def purge_old_recordings(
             wav.unlink()
             purged.append(wav)
             age_days = (now - mtime) / 86400.0
-            print(f"[RETENTION] Purged {wav.name} (age: {age_days:.1f} days)")
+            print(f"[RETENTION] Purged {_header_field(wav.name)} (age: {age_days:.1f} days)")
         except OSError as e:
-            print(f"[RETENTION] Failed to remove {wav.name}: {e}")
+            print(f"[RETENTION] Failed to remove {_header_field(wav.name)}: {e}")
 
     return purged
 
@@ -538,6 +724,9 @@ def do_transcribe_last():
         except Exception as e:
             print(f"[WHISPER] Router path failed ({e}); falling back to in-proc")
             txt = transcribe(wav)
+        if not _is_transcript_complete(Path(txt)):
+            notify("Meetcap", "🤫 No speech detected", os.path.basename(txt))
+            return {"ok": True, "file": txt, "silence": True}
         notify("Meetcap", "✅ Transcript done", os.path.basename(txt))
         # #16: Durable export job — enqueue instead of untracked daemon thread
         enqueue_export_job(txt)
@@ -574,7 +763,7 @@ def _parse_export_result(stdout: str) -> dict | None:
 def auto_export(txt_path: str):
     """Run export_to_vault.py in a subprocess after transcription."""
     try:
-        print(f"[EXPORT] Auto-exporting {txt_path} to vault...")
+        print(f"[EXPORT] Auto-exporting {_header_field(txt_path)} to vault...")
         notify("Meetcap", "📋 Generating summary...", "Exporting to Obsidian")
         result = subprocess.run(
             [sys.executable, str(BASE_DIR / "export_to_vault.py"), txt_path],
@@ -664,7 +853,8 @@ def standalone_transcribe_cmd(wav_path_str: str) -> dict:
     """#29: Standalone transcribe — runs transcribe(Path(wav)) in-process, no daemon required.
 
     Missing file → explicit error, ok=False.
-    On success returns {"ok": True, "file": <txt_path>}.
+    On success returns {"ok": True, "file": <txt_path>}; a silence transcript (no
+    timestamped line) returns {"ok": True, "file": <txt_path>, "silence": True}.
     """
     wav = Path(wav_path_str)
     if not wav.exists():
@@ -672,6 +862,9 @@ def standalone_transcribe_cmd(wav_path_str: str) -> dict:
     try:
         notify("Meetcap", "📝 Transcribing (standalone)...", wav.name)
         txt = transcribe(wav)
+        if not _is_transcript_complete(Path(txt)):
+            notify("Meetcap", "🤫 No speech detected", os.path.basename(txt))
+            return {"ok": True, "file": txt, "silence": True}
         notify("Meetcap", "✅ Transcript done", os.path.basename(txt))
         return {"ok": True, "file": txt}
     except Exception as e:
