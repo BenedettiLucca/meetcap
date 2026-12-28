@@ -334,7 +334,7 @@ def _run_strict_stdout(tmp_path, body):
         "from unittest.mock import Mock\n"
         "import faster_whisper, meetcap\n"
         "m = Mock()\n"
-        + f"m.transcribe.return_value = ({body['segments']!r}, SimpleNamespace(language='en', language_probability=1.0, duration=600.0, duration_after_vad={body['vad']!r}))\n"
+        + f"m.transcribe.return_value = ([SimpleNamespace(start=s['start'], end=s['end'], text=s['text']) for s in {body['segments']!r}], SimpleNamespace(language='en', language_probability=1.0, duration=600.0, duration_after_vad={body['vad']!r}))\n"
         + "faster_whisper.WhisperModel = lambda *a, **k: m\n"
         "import json as _j, urllib.request as _ur\n"
         "class _Resp:\n"
@@ -345,7 +345,8 @@ def _run_strict_stdout(tmp_path, body):
         "meetcap.notify = lambda *a, **k: None\n"
         + f"meetcap.RECORDINGS_DIR = __import__('pathlib').Path({str(tmp_path)!r})\n"
         + "meetcap.export_jobs_path = lambda: meetcap.RECORDINGS_DIR / 'jobs.json'\n"
-        "meetcap.save_state = lambda *a, **k: None\n"
+        + "meetcap.save_state = lambda *a, **k: None\n"
+        + "meetcap.state.is_recording = False; meetcap.state.recording_proc = None; meetcap.state.recording_file = None; meetcap.state.recording_since = None; meetcap.state.is_transcribing = False; meetcap.state.last_error = None\n"
         + "wav = __import__('pathlib').Path(sys.argv[1])\n"
         + body["call"] + "\n"
     )
@@ -359,7 +360,7 @@ def _run_strict_stdout(tmp_path, body):
 
 def test_non_utf8_name_local_transcribe_under_strict_stdout(tmp_path):
     """Local writer + print() of the odd-named paths: a real UTF-8 process must not crash."""
-    proc, wav = _run_strict_stdout(tmp_path, {"segments": [SimpleNamespace(start=0.0, end=1.0, text="oi")], "vad": 120.0, "router": {}, "call": "print(meetcap.transcribe(wav))"})
+    proc, wav = _run_strict_stdout(tmp_path, {"segments": [{"start": 0.0, "end": 1.0, "text": "oi"}], "vad": 120.0, "router": {}, "call": "r = meetcap.transcribe(wav); print('RETURNED', r.endswith('.txt'))"})
     assert proc.returncode == 0, proc.stderr[-600:]
     assert "[DONE]" in proc.stdout and not _has_surrogate(proc.stdout)
     txt = wav.with_suffix(".txt")
@@ -370,7 +371,7 @@ def test_non_utf8_name_local_transcribe_under_strict_stdout(tmp_path):
 
 def test_non_utf8_name_router_writer_under_strict_stdout(tmp_path):
     """Router multipart filename carries an odd name: the request body must still encode."""
-    proc, wav = _run_strict_stdout(tmp_path, {"segments": [], "vad": 0.0, "router": {"segments": [{"start": 0.0, "end": 1.0, "text": "oi"}], "model": "m", "language": "en"}, "call": "print(meetcap.transcribe_via_router(wav))"})
+    proc, wav = _run_strict_stdout(tmp_path, {"segments": [], "vad": 0.0, "router": {"segments": [{"start": 0.0, "end": 1.0, "text": "oi"}], "model": "m", "language": "en"}, "call": "r = meetcap.transcribe_via_router(wav); print('RETURNED', r.endswith('.txt'))"})
     assert proc.returncode == 0, proc.stderr[-600:]
     assert "[DONE via router]" in proc.stdout
     assert meetcap._is_transcript_complete(wav.with_suffix(".txt"))
@@ -382,11 +383,12 @@ def test_non_utf8_name_guard_message_is_printable_under_strict_stdout(tmp_path):
     wav = _odd_named_wav(tmp_path)
     wav.write_bytes(b"\x00" * 1024)
     wav.with_suffix(".txt").write_text(VALID_TXT, encoding="utf-8")
-    proc, _ = _run_strict_stdout(tmp_path, {"segments": [], "vad": 0.0, "router": {}, "call": "r = meetcap.do_transcribe_last(); print(json.dumps(r)); print(json.dumps({'prior_kept': 'CANARY-PRIOR-7391' in wav.with_suffix('.txt').read_text(encoding='utf-8')}))"})
+    proc, _ = _run_strict_stdout(tmp_path, {"segments": [], "vad": 0.0, "router": {}, "call": "r = meetcap.do_transcribe_last(); print('RESULT', json.dumps(r)); print('RESULT', json.dumps({'prior_kept': 'CANARY-PRIOR-7391' in wav.with_suffix('.txt').read_text(encoding='utf-8')}))"})
     assert proc.returncode == 0, proc.stderr[-600:]
-    result = json.loads(proc.stdout.strip().splitlines()[0])
+    payload = [line[len("RESULT "):] for line in proc.stdout.splitlines() if line.startswith("RESULT ")]
+    result, tail = json.loads(payload[0]), json.loads(payload[1])
     assert result["ok"] is False and "preserved for" in result["error"]
-    assert not _has_surrogate(result["error"]) and json.loads(proc.stdout.strip().splitlines()[-1])["prior_kept"] is True
+    assert not _has_surrogate(result["error"]) and tail["prior_kept"] is True
 
 
 def test_fd_is_closed_when_fdopen_fails_after_mkstemp(tmp_path, monkeypatch):
