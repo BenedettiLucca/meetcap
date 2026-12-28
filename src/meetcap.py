@@ -520,9 +520,13 @@ def transcribe(wav_path):
 
 
 def _header_field(value: object) -> str:
-    """Replace control characters (Unicode category Cc, incl. CR/LF) with spaces."""
+    """Replace every line-break character with a space.
+
+    str.splitlines() breaks on Cc controls (CR, LF, VT, FF, FS, GS, RS, NEL) and on the
+    Unicode line/paragraph separators U+2028/U+2029 (categories Zl, Zp); none may reach a
+    header field, or a recording name could plant a `---` line in the header."""
     return "".join(
-        " " if unicodedata.category(ch) == "Cc" else ch for ch in str(value)
+        " " if unicodedata.category(ch) in ("Cc", "Zl", "Zp") else ch for ch in str(value)
     )
 
 
