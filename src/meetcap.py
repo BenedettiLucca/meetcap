@@ -336,7 +336,7 @@ def transcribe_via_router(wav_path):
             f'--{boundary}\r\nContent-Disposition: form-data; name="{name}"\r\n\r\n{value}\r\n'.encode()
         )
     parts.append(
-        f'--{boundary}\r\nContent-Disposition: form-data; name="file"; filename="{wav_path.name}"\r\n'
+        f'--{boundary}\r\nContent-Disposition: form-data; name="file"; filename="{_header_field(wav_path.name)}"\r\n'
         f"Content-Type: audio/wav\r\n\r\n".encode() + audio + b"\r\n"
     )
     parts.append(f"--{boundary}--\r\n".encode())
@@ -399,7 +399,7 @@ def transcribe_via_router(wav_path):
         transcript,
         "router response yielded no timestamped lines",
     )
-    print(f"[DONE via router] {txt_path}")
+    print(f"[DONE via router] {_header_field(txt_path)}")
     return str(txt_path)
 
 
@@ -410,7 +410,7 @@ def transcribe(wav_path):
         print(f"[WHISPER] Loading {model_name} on {device}/{compute_type}...")
         model = WhisperModel(model_name, device=device, compute_type=compute_type)
         try:
-            print(f"[WHISPER] Transcribing {wav_path}...")
+            print(f"[WHISPER] Transcribing {_header_field(wav_path)}...")
             segments, info = model.transcribe(
                 str(wav_path),
                 beam_size=5,
@@ -465,7 +465,7 @@ def transcribe(wav_path):
                 "# Meetcap Transcript",
                 f"Date: {datetime.now().strftime('%Y-%m-%d %H:%M')}",
                 f"File: {_header_field(wav_path.name)}",
-                f"Model: {_header_field(model_name)} ({device}/{compute_type})",
+                f"Model: {_header_field(model_name)} ({_header_field(device)}/{_header_field(compute_type)})",
                 f"Language: {_header_field(info.language)} ({info.language_probability:.1%})",
                 f"Duration: {info.duration:.1f}s",
                 "",
@@ -476,7 +476,7 @@ def transcribe(wav_path):
 
             transcript = "\n".join(lines)
             txt_path = _write_transcript(wav_path, transcript, preserve_reason)
-            print(f"[DONE] {txt_path}")
+            print(f"[DONE] {_header_field(txt_path)}")
             return str(txt_path)
         finally:
             del model
@@ -526,7 +526,8 @@ def _header_field(value: object) -> str:
     Unicode line/paragraph separators U+2028/U+2029 (categories Zl, Zp); none may reach a
     header field, or a recording name could plant a `---` line in the header. Surrogates
     (Cs) come from names with bytes that are not valid UTF-8 and cannot be written to a
-    UTF-8 stream at all, so they are replaced as well."""
+    UTF-8 stream at all, so they are replaced as well. The same helper is used wherever the
+    writer names a recording in a message, on stdout, or in the router's multipart header."""
     return "".join(
         " " if unicodedata.category(ch) in ("Cc", "Zl", "Zp", "Cs") else ch
         for ch in str(value)
@@ -596,11 +597,11 @@ def _write_transcript(wav_path: Path, transcript: str, reason: str) -> Path:
     if transcript_segments.count_timestamped_lines(transcript) < 1:
         if prior_state == "complete":
             raise IncompleteTranscriptError(
-                f"previous complete transcript preserved for {wav_path.name}: {reason}"
+                f"previous complete transcript preserved for {_header_field(wav_path.name)}: {reason}"
             )
         if prior_state == "unreadable":
             raise IncompleteTranscriptError(
-                f"previous transcript unreadable, preserved for {wav_path.name}: {reason}"
+                f"previous transcript unreadable, preserved for {_header_field(wav_path.name)}: {reason}"
             )
 
     fd, tmp_name = tempfile.mkstemp(
@@ -608,21 +609,29 @@ def _write_transcript(wav_path: Path, transcript: str, reason: str) -> Path:
         prefix=f"{txt_path.stem}.",
         suffix=".tmp",
     )
+    fd_wrapped = False
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as tmp_file:
+        tmp_file = os.fdopen(fd, "w", encoding="utf-8")
+        fd_wrapped = True  # from here on the file object owns the descriptor
+        with tmp_file:
             tmp_file.write(transcript)
         try:
             current_fp = _stat_fingerprint(txt_path)
         except OSError as exc:
             raise IncompleteTranscriptError(
-                f"previous transcript unreadable, preserved for {wav_path.name}: {exc}"
+                f"previous transcript unreadable, preserved for {_header_field(wav_path.name)}: {exc}"
             ) from exc
         if current_fp != prior_fp:
             raise IncompleteTranscriptError(
-                f"transcript changed during transcription, preserved for {wav_path.name}"
+                f"transcript changed during transcription, preserved for {_header_field(wav_path.name)}"
             )
         os.replace(tmp_name, txt_path)  # atomic: crash can't leave partial txt (#37)
     except BaseException:
+        if not fd_wrapped:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
         try:
             os.unlink(tmp_name)
         except OSError:
@@ -754,7 +763,7 @@ def _parse_export_result(stdout: str) -> dict | None:
 def auto_export(txt_path: str):
     """Run export_to_vault.py in a subprocess after transcription."""
     try:
-        print(f"[EXPORT] Auto-exporting {txt_path} to vault...")
+        print(f"[EXPORT] Auto-exporting {_header_field(txt_path)} to vault...")
         notify("Meetcap", "📋 Generating summary...", "Exporting to Obsidian")
         result = subprocess.run(
             [sys.executable, str(BASE_DIR / "export_to_vault.py"), txt_path],

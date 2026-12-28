@@ -333,9 +333,10 @@ unreadable, preserved for <wav>: <reason>") — never a raw `OSError`.
 
 ### 9.4 UTF-8 explicitly
 
-The temporary file is written with `encoding="utf-8"` (the readers already decode UTF-8), so a
-transcript is written correctly under any locale. The non-`OSError` cleanup path stays covered
-by a mocked `write_text`.
+The temporary file is written through `os.fdopen(fd, "w", encoding="utf-8")` (the readers already
+decode UTF-8), so a transcript is written correctly under any locale. The non-`OSError` cleanup
+path stays covered by a mocked write. If wrapping the fresh descriptor fails, the descriptor is
+closed before the temp file is removed.
 
 ### 9.5 The separator is exactly `---`
 
@@ -351,7 +352,8 @@ content, never a separator.
   `_is_transcript_complete` False, no export job, and an expired WAV with that transcript is
   not purged. The written header has no line break inside `File:`.
 - Router response whose `model` or `language` contains `\n---\n[00:00 → 00:01] x`: the written
-  transcript has the separator exactly once and is not complete when the body is empty.
+  transcript has the separator exactly once (the router path rejects an empty body before any
+  header is built; the empty-body silence case is covered on the local writer).
 - Pre-existing writable file at `<stem>.tmp`: byte-identical after a successful transcription
   and after an `os.replace` failure.
 - Input recording named `rec.tmp` (writable): transcribed to `rec.txt`, input byte-identical.
@@ -359,8 +361,23 @@ content, never a separator.
   classified unreadable, silence preserved with `unreadable`, no `*.tmp`.
 - Same-length replacement of the prior during the write with its mtime restored (`os.utime`) →
   raise with `changed during transcription`; the other content stays.
-- `write_text` called with `encoding="utf-8"` (pin on the spy) — and under `LC_ALL=C`
+- `os.fdopen` called with `encoding="utf-8"` (spy) — and under `LC_ALL=C`
   (`PYTHONUTF8=0`, `PYTHONCOERCECLOCALE=0`, subprocess) a valid transcript is written.
+- A recording whose name carries a byte that is not valid UTF-8 is transcribed by both writers
+  under a strict UTF-8 stdout (`PYTHONIOENCODING=utf-8`, subprocess — pytest's capture does not
+  enforce `errors="strict"`), and a preserved-transcript error naming it reaches the caller as the
+  `ok False` outcome instead of raising from the `print` of the message.
 - Padded `---` line is content, not a separator: a transcript whose only `---` is padded has
   no separator, so it is not complete, and `count_timestamped_lines` treats the text as
   separator-less (all lines count, as in 8.1).
+
+
+### 9.7 Accepted residuals (review round 3c)
+
+- A symlink at the `.txt` path: `os.replace` swaps the symlink itself for a regular file; the
+  target keeps its old content. This is the POSIX atomic-replace semantics and is kept — following
+  the link would require a non-atomic write.
+- A prior transcript in UTF-16, or a UTF-8 file whose first line is a padded/BOM-prefixed
+  separator, classifies as `incomplete` (the readers decode UTF-8); out of scope.
+- Stems longer than ~242 bytes fail in `mkstemp` with `ENAMETOOLONG` (previously ~251 with the
+  fixed `.tmp` suffix).
