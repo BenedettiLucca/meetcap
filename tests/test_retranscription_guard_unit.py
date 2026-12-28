@@ -167,7 +167,7 @@ def test_complete_prior_replaced_by_valid_local_segments(
 ) -> None:
     wav_path = _make_wav(tmp_path)
     txt_path = wav_path.with_suffix(".txt")
-    tmp_file = wav_path.with_suffix(".tmp")
+    fixed_tmp = wav_path.with_suffix(".tmp")
     txt_path.write_text(COMPLETE_PRIOR_TXT, encoding="utf-8")
 
     segments = [SimpleNamespace(start=0.0, end=3.0, text="fresh local transcript")]
@@ -184,7 +184,13 @@ def test_complete_prior_replaced_by_valid_local_segments(
 
     out = meetcap.transcribe(wav_path)
     assert Path(out) == txt_path
-    assert calls == [(tmp_file, txt_path)]
+    assert len(calls) == 1
+    src, dst = calls[0]
+    assert src.parent == tmp_path
+    assert src.suffix == ".tmp"
+    assert src != fixed_tmp
+    assert src.name.startswith(f"{wav_path.stem}.")
+    assert dst == txt_path
     content = txt_path.read_text(encoding="utf-8")
     assert "[00:00 → 00:03] fresh local transcript" in content
     assert CANARY not in content
@@ -214,28 +220,44 @@ def test_local_os_replace_failure_preserves_prior_and_cleans_tmp(
     assert list(tmp_path.glob("*.tmp")) == []
 
 
+class _FailingFdWriter:
+    def __init__(self, real_file, exc: BaseException) -> None:
+        self._real = real_file
+        self._exc = exc
+
+    def write(self, data: str) -> int:
+        # Simulate a partial write before raising.
+        self._real.write(data[:7])
+        self._real.flush()
+        raise self._exc
+
+    def __enter__(self) -> _FailingFdWriter:
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> bool:
+        self._real.close()
+        return False
+
+
 def test_local_write_text_failure_preserves_prior_and_cleans_tmp(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     wav_path = _make_wav(tmp_path)
     txt_path = wav_path.with_suffix(".txt")
-    tmp_file = wav_path.with_suffix(".tmp")
     txt_path.write_text(COMPLETE_PRIOR_TXT, encoding="utf-8")
     prior_bytes = txt_path.read_bytes()
 
     segments = [SimpleNamespace(start=0.0, end=3.0, text="new content")]
     _install_local_model(monkeypatch, segments, _silence_info(3.0))
 
-    real_write_text = Path.write_text
-
-    def _failing_write_text(self: Path, data: str, *args, **kwargs):
-        if self == tmp_file:
-            # Simulate a partial write before raising OSError.
-            self.write_bytes(b"partial")
-            raise OSError("simulated write failure")
-        return real_write_text(self, data, *args, **kwargs)
-
-    monkeypatch.setattr(Path, "write_text", _failing_write_text)
+    real_fdopen = meetcap.os.fdopen
+    monkeypatch.setattr(
+        meetcap.os,
+        "fdopen",
+        lambda fd, *a, **k: _FailingFdWriter(
+            real_fdopen(fd, *a, **k), OSError("simulated write failure")
+        ),
+    )
 
     with pytest.raises(OSError, match="simulated write failure"):
         meetcap.transcribe(wav_path)
@@ -271,21 +293,19 @@ def test_router_write_text_failure_preserves_prior_and_cleans_tmp(
 ) -> None:
     wav_path = _make_wav(tmp_path)
     txt_path = wav_path.with_suffix(".txt")
-    tmp_file = wav_path.with_suffix(".tmp")
     txt_path.write_text(COMPLETE_PRIOR_TXT, encoding="utf-8")
     prior_bytes = txt_path.read_bytes()
 
     _install_router(monkeypatch, _valid_router_payload())
 
-    real_write_text = Path.write_text
-
-    def _failing_write_text(self: Path, data: str, *args, **kwargs):
-        if self == tmp_file:
-            self.write_bytes(b"partial")
-            raise OSError("simulated router write failure")
-        return real_write_text(self, data, *args, **kwargs)
-
-    monkeypatch.setattr(Path, "write_text", _failing_write_text)
+    real_fdopen = meetcap.os.fdopen
+    monkeypatch.setattr(
+        meetcap.os,
+        "fdopen",
+        lambda fd, *a, **k: _FailingFdWriter(
+            real_fdopen(fd, *a, **k), OSError("simulated router write failure")
+        ),
+    )
 
     with pytest.raises(OSError, match="simulated router write failure"):
         meetcap.transcribe_via_router(wav_path)
@@ -299,7 +319,7 @@ def test_router_replaces_complete_prior_with_valid_payload(
 ) -> None:
     wav_path = _make_wav(tmp_path)
     txt_path = wav_path.with_suffix(".txt")
-    tmp_file = wav_path.with_suffix(".tmp")
+    fixed_tmp = wav_path.with_suffix(".tmp")
     txt_path.write_text(COMPLETE_PRIOR_TXT, encoding="utf-8")
 
     _install_router(monkeypatch, _valid_router_payload("updated router transcript"))
@@ -315,7 +335,13 @@ def test_router_replaces_complete_prior_with_valid_payload(
 
     out = meetcap.transcribe_via_router(wav_path)
     assert Path(out) == txt_path
-    assert calls == [(tmp_file, txt_path)]
+    assert len(calls) == 1
+    src, dst = calls[0]
+    assert src.parent == tmp_path
+    assert src.suffix == ".tmp"
+    assert src != fixed_tmp
+    assert src.name.startswith(f"{wav_path.stem}.")
+    assert dst == txt_path
     content = txt_path.read_text(encoding="utf-8")
     assert "[00:00 → 00:04] updated router transcript" in content
     assert CANARY not in content

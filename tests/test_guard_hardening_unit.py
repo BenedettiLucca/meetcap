@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import os
+import subprocess
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -223,21 +224,20 @@ def test_race_txt_created_during_write_preserves_other_writer(
 ) -> None:
     wav_path = _make_wav(tmp_path)
     txt_path = wav_path.with_suffix(".txt")
-    tmp_file = wav_path.with_suffix(".tmp")
 
     _install_local_model(monkeypatch, _valid_segments(), _silence_info(3.0))
 
-    real_write_text = Path.write_text
+    real_fdopen = meetcap.os.fdopen
     injected = False
 
-    def _racy_write_text(self: Path, data: str, *args, **kwargs):
+    def _racy_fdopen(fd: int, *args, **kwargs):
         nonlocal injected
-        if self == tmp_file and not injected:
+        if not injected:
             injected = True
-            real_write_text(txt_path, OTHER_WRITER_TXT, encoding="utf-8")
-        return real_write_text(self, data, *args, **kwargs)
+            txt_path.write_text(OTHER_WRITER_TXT, encoding="utf-8")
+        return real_fdopen(fd, *args, **kwargs)
 
-    monkeypatch.setattr(Path, "write_text", _racy_write_text)
+    monkeypatch.setattr(meetcap.os, "fdopen", _racy_fdopen)
 
     with pytest.raises(meetcap.IncompleteTranscriptError, match="changed during transcription"):
         meetcap.transcribe(wav_path)
@@ -253,6 +253,7 @@ def test_preexisting_readonly_tmp_is_not_deleted_on_failure(
     if os.geteuid() == 0:
         pytest.skip("chmod 0o444 is still writable as root")
     wav_path = _make_wav(tmp_path)
+    txt_path = wav_path.with_suffix(".txt")
     tmp_file = wav_path.with_suffix(".tmp")
     preexisting_bytes = b"pre-existing sentinel tmp content\n"
     tmp_file.write_bytes(preexisting_bytes)
@@ -261,13 +262,43 @@ def test_preexisting_readonly_tmp_is_not_deleted_on_failure(
     _install_local_model(monkeypatch, _valid_segments(), _silence_info(3.0))
 
     try:
-        with pytest.raises(PermissionError):
+        meetcap.transcribe(wav_path)
+        assert tmp_file.exists()
+        assert tmp_file.read_bytes() == preexisting_bytes
+        assert meetcap._is_transcript_complete(txt_path) is True
+
+        txt_path.unlink()
+        monkeypatch.setattr(
+            meetcap.os,
+            "replace",
+            lambda src, dst: (_ for _ in ()).throw(OSError("disk full")),
+        )
+        with pytest.raises(OSError, match="disk full"):
             meetcap.transcribe(wav_path)
         assert tmp_file.exists()
         assert tmp_file.read_bytes() == preexisting_bytes
+        assert sorted(p.name for p in tmp_path.glob("*.tmp")) == [tmp_file.name]
     finally:
         if tmp_file.exists():
             tmp_file.chmod(0o644)
+
+
+class _FailingFdWriter:
+    def __init__(self, real_file, exc: BaseException) -> None:
+        self._real = real_file
+        self._exc = exc
+
+    def write(self, data: str) -> int:
+        self._real.write(data[:7])
+        self._real.flush()
+        raise self._exc
+
+    def __enter__(self) -> _FailingFdWriter:
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> bool:
+        self._real.close()
+        return False
 
 
 def test_unicode_encode_error_cleans_own_tmp(
@@ -275,26 +306,23 @@ def test_unicode_encode_error_cleans_own_tmp(
 ) -> None:
     wav_path = _make_wav(tmp_path)
     txt_path = wav_path.with_suffix(".txt")
-    tmp_file = wav_path.with_suffix(".tmp")
     txt_path.write_text(COMPLETE_PRIOR_TXT, encoding="utf-8")
     prior_bytes = txt_path.read_bytes()
 
     _install_local_model(monkeypatch, _valid_segments(), _silence_info(3.0))
 
-    real_write_text = Path.write_text
-
-    def _unicode_fail(self: Path, data: str, *args, **kwargs):
-        if self == tmp_file:
-            self.write_bytes(b"partial")
-            raise UnicodeEncodeError("ascii", "\u2192", 0, 1, "ordinal not in range(128)")
-        return real_write_text(self, data, *args, **kwargs)
-
-    monkeypatch.setattr(Path, "write_text", _unicode_fail)
+    real_fdopen = meetcap.os.fdopen
+    exc = UnicodeEncodeError("ascii", "\u2192", 0, 1, "ordinal not in range(128)")
+    monkeypatch.setattr(
+        meetcap.os,
+        "fdopen",
+        lambda fd, *a, **k: _FailingFdWriter(real_fdopen(fd, *a, **k), exc),
+    )
 
     with pytest.raises(UnicodeEncodeError):
         meetcap.transcribe(wav_path)
 
-    assert not tmp_file.exists()
+    assert list(tmp_path.glob("*.tmp")) == []
     assert txt_path.read_bytes() == prior_bytes
 
 
@@ -303,26 +331,23 @@ def test_router_unicode_encode_error_cleans_own_tmp(
 ) -> None:
     wav_path = _make_wav(tmp_path)
     txt_path = wav_path.with_suffix(".txt")
-    tmp_file = wav_path.with_suffix(".tmp")
     txt_path.write_text(COMPLETE_PRIOR_TXT, encoding="utf-8")
     prior_bytes = txt_path.read_bytes()
 
     _install_router(monkeypatch, _valid_router_payload())
 
-    real_write_text = Path.write_text
-
-    def _unicode_fail(self: Path, data: str, *args, **kwargs):
-        if self == tmp_file:
-            self.write_bytes(b"partial")
-            raise UnicodeEncodeError("ascii", "\u2192", 0, 1, "ordinal not in range(128)")
-        return real_write_text(self, data, *args, **kwargs)
-
-    monkeypatch.setattr(Path, "write_text", _unicode_fail)
+    real_fdopen = meetcap.os.fdopen
+    exc = UnicodeEncodeError("ascii", "\u2192", 0, 1, "ordinal not in range(128)")
+    monkeypatch.setattr(
+        meetcap.os,
+        "fdopen",
+        lambda fd, *a, **k: _FailingFdWriter(real_fdopen(fd, *a, **k), exc),
+    )
 
     with pytest.raises(UnicodeEncodeError):
         meetcap.transcribe_via_router(wav_path)
 
-    assert not tmp_file.exists()
+    assert list(tmp_path.glob("*.tmp")) == []
     assert txt_path.read_bytes() == prior_bytes
 
 
@@ -336,18 +361,23 @@ def test_pin_cleanup_unlink_error_does_not_mask_original_error(
 
     _install_local_model(monkeypatch, _valid_segments(), _silence_info(3.0))
 
+    unlink_calls: list[str] = []
+
     def _disk_full(src, dst) -> None:
         raise OSError("disk full")
 
-    def _unlink_fail(self: Path, missing_ok: bool = False) -> None:
+    def _unlink_fail(path) -> None:
+        unlink_calls.append(str(path))
         raise OSError("unlink denied")
 
     monkeypatch.setattr(meetcap.os, "replace", _disk_full)
-    monkeypatch.setattr(Path, "unlink", _unlink_fail)
+    monkeypatch.setattr(meetcap.os, "unlink", _unlink_fail)
 
     with pytest.raises(OSError, match="disk full"):
         meetcap.transcribe(wav_path)
 
+    assert len(unlink_calls) == 1
+    assert unlink_calls[0].endswith(".tmp")
     assert txt_path.read_bytes() == prior_bytes
 
 
@@ -482,3 +512,130 @@ def test_padded_separator_is_not_treated_as_separator(tmp_path: Path) -> None:
     crlf_txt.write_bytes(b"# H\r\n---\r\n[00:00 \xe2\x86\x92 00:01] hi\r\n")
     assert meetcap._is_transcript_complete(crlf_txt) is True
     assert meetcap._classify_prior_transcript(crlf_txt)[0] == "complete"
+
+
+# ── Step 3 (§9.2 & §9.4): unique temp file and explicit UTF-8 ────────
+
+
+def test_stale_writable_tmp_untouched_after_success_and_replace_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    wav_path = _make_wav(tmp_path, "stale.wav")
+    txt_path = wav_path.with_suffix(".txt")
+    stale_tmp = wav_path.with_suffix(".tmp")
+    stale_tmp.write_bytes(b"STALE-WRITABLE-TMP")
+
+    _install_local_model(monkeypatch, _valid_segments(), _silence_info(3.0))
+
+    meetcap.transcribe(wav_path)
+    assert stale_tmp.exists()
+    assert stale_tmp.read_bytes() == b"STALE-WRITABLE-TMP"
+    assert meetcap._is_transcript_complete(txt_path) is True
+    assert sorted(p.name for p in tmp_path.glob("*.tmp")) == [stale_tmp.name]
+
+    txt_path.unlink()
+    monkeypatch.setattr(
+        meetcap.os,
+        "replace",
+        lambda src, dst: (_ for _ in ()).throw(OSError("disk full")),
+    )
+    with pytest.raises(OSError, match="disk full"):
+        meetcap.transcribe(wav_path)
+
+    assert stale_tmp.exists()
+    assert stale_tmp.read_bytes() == b"STALE-WRITABLE-TMP"
+    assert sorted(p.name for p in tmp_path.glob("*.tmp")) == [stale_tmp.name]
+
+
+def test_input_named_rec_tmp_transcribed_without_touching_input(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    rec = tmp_path / "rec.tmp"
+    rec.write_bytes(b"RIFF-SYNTH-AUDIO")
+    _install_local_model(monkeypatch, _valid_segments(), _silence_info(3.0))
+    monkeypatch.setattr(meetcap, "notify", lambda *a, **k: None)
+    monkeypatch.setattr(meetcap, "save_state", lambda *a, **k: None)
+
+    result = meetcap.standalone_transcribe_cmd(str(rec))
+    out = Path(result["file"])
+    assert result["ok"] is True
+    assert out.name == "rec.txt"
+    assert "[00:00 → 00:03] fresh local transcript" in out.read_text(encoding="utf-8")
+    assert rec.exists()
+    assert rec.read_bytes() == b"RIFF-SYNTH-AUDIO"
+    assert sorted(p.name for p in tmp_path.glob("*.tmp")) == ["rec.tmp"]
+
+
+def test_broken_symlink_and_loop_at_tmp_untouched(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _install_local_model(monkeypatch, _valid_segments(), _silence_info(3.0))
+
+    wav_broken = _make_wav(tmp_path, "broken.wav")
+    broken_tmp = wav_broken.with_suffix(".tmp")
+    broken_tmp.symlink_to(tmp_path / "nowhere")
+    meetcap.transcribe(wav_broken)
+    assert broken_tmp.is_symlink()
+    assert sorted(p.name for p in tmp_path.glob("*.tmp")) == [broken_tmp.name]
+
+    wav_loop = _make_wav(tmp_path, "loop.wav")
+    loop_tmp = wav_loop.with_suffix(".tmp")
+    loop_tmp.symlink_to(loop_tmp.name)
+    meetcap.transcribe(wav_loop)
+    assert loop_tmp.is_symlink()
+    assert sorted(p.name for p in tmp_path.glob("*.tmp")) == sorted(
+        [broken_tmp.name, loop_tmp.name]
+    )
+
+
+def test_fdopen_called_with_utf8_encoding(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    wav_path = _make_wav(tmp_path, "enc.wav")
+    _install_local_model(monkeypatch, _valid_segments(), _silence_info(3.0))
+
+    real_fdopen = meetcap.os.fdopen
+    seen: list[str | None] = []
+
+    def _spy_fdopen(fd: int, *args, **kwargs):
+        seen.append(kwargs.get("encoding"))
+        return real_fdopen(fd, *args, **kwargs)
+
+    monkeypatch.setattr(meetcap.os, "fdopen", _spy_fdopen)
+    meetcap.transcribe(wav_path)
+    assert seen == ["utf-8"]
+
+
+def test_write_transcript_under_lc_all_c_subprocess(tmp_path: Path) -> None:
+    wav_path = tmp_path / "locale.wav"
+    wav_path.write_bytes(b"\x00" * 64)
+    code = (
+        "import json, sys; from pathlib import Path; from types import SimpleNamespace; "
+        "from unittest.mock import Mock; "
+        f"sys.path.insert(0, {SRC_DIR!r}); "
+        "import faster_whisper, meetcap; "
+        "m = Mock(); "
+        "m.transcribe.return_value = ("
+        "[SimpleNamespace(start=0.0, end=1.0, text='oi')], "
+        "SimpleNamespace(language='en', language_probability=1.0, duration=1.0, duration_after_vad=1.0)); "
+        "faster_whisper.WhisperModel = lambda *a, **k: m; "
+        "meetcap.notify = lambda *a, **k: None; meetcap.save_state = lambda *a, **k: None; "
+        f"out = Path(meetcap.transcribe(Path({str(wav_path)!r}))); "
+        "print(json.dumps({'complete': meetcap._is_transcript_complete(out)}))"
+    )
+    env = {
+        **os.environ,
+        "TMPDIR": "/tmp",
+        "LC_ALL": "C",
+        "LANG": "C",
+        "PYTHONUTF8": "0",
+        "PYTHONCOERCECLOCALE": "0",
+    }
+    proc = subprocess.run(
+        [sys.executable, "-c", code],
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert json.loads(proc.stdout.strip().splitlines()[-1]) == {"complete": True}

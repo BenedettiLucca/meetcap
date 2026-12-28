@@ -16,6 +16,7 @@ import signal
 import shutil
 import socket
 import subprocess
+import tempfile
 import threading
 import time
 import unicodedata
@@ -596,21 +597,24 @@ def _write_transcript(wav_path: Path, transcript: str, reason: str) -> Path:
                 f"previous transcript unreadable, preserved for {wav_path.name}: {reason}"
             )
 
-    tmp_path = wav_path.with_suffix(".tmp")
-    tmp_preexisting = tmp_path.exists()
+    fd, tmp_name = tempfile.mkstemp(
+        dir=txt_path.parent,
+        prefix=f"{txt_path.stem}.",
+        suffix=".tmp",
+    )
     try:
-        tmp_path.write_text(transcript)
+        with os.fdopen(fd, "w", encoding="utf-8") as tmp_file:
+            tmp_file.write(transcript)
         if _stat_fingerprint(txt_path) != prior_fp:
             raise IncompleteTranscriptError(
                 f"transcript changed during transcription, preserved for {wav_path.name}"
             )
-        os.replace(tmp_path, txt_path)  # atomic: crash can't leave partial txt (#37)
+        os.replace(tmp_name, txt_path)  # atomic: crash can't leave partial txt (#37)
     except BaseException:
-        if not tmp_preexisting:
-            try:
-                tmp_path.unlink(missing_ok=True)
-            except OSError:
-                pass
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
         raise
     return txt_path
 
