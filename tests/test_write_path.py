@@ -275,6 +275,22 @@ def test_router_model_language_newlines_do_not_inject_separator(tmp_path, monkey
 
 
 
+@pytest.mark.parametrize("sep_char", ["\u2028", "\u2029"], ids=["line-separator", "paragraph-separator"])
+def test_unicode_line_separators_in_name_do_not_inject_separator(tmp_path, monkeypatch, sep_char):
+    """str.splitlines() also breaks on U+2028/U+2029 (categories Zl/Zp); the header sanitizer must
+    replace them too, or a recording name can still plant a `---` line in the header (§9.1)."""
+    wav = make_recording(tmp_path, f"x{sep_char}---{sep_char}[00:00 → 00:01] y", 1.0)
+    txt = wav.with_suffix(".txt")
+    _install_local_model(monkeypatch, segments=[], info=_make_info(0.0))
+
+    meetcap.transcribe(wav)
+
+    lines = txt.read_text(encoding="utf-8").splitlines()
+    assert lines.count("---") == 1, lines
+    assert meetcap._is_transcript_complete(txt) is False
+    assert sep_char not in next(line for line in lines if line.startswith("File:"))
+
+
 def test_local_model_language_newline_does_not_inject_separator(tmp_path, monkeypatch):
     """The local writer takes `Language:` from the model's `info.language`; a value with an
     embedded separator must not turn a silence transcript into a complete one (§9.1)."""
